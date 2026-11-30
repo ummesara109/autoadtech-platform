@@ -185,6 +185,27 @@ tbody tr:last-child td{border-bottom:0}
 .leaflet-tile-pane{filter:grayscale(1) contrast(1.05)}
 :root[data-theme="dark"] .leaflet-tile-pane{filter:grayscale(1) invert(1) brightness(.85) contrast(1.1)}
 .mk span{display:block;width:18px;height:18px;border-radius:50%;background:#0a0a0a;border:3px solid #fff;box-shadow:0 0 0 2px #0a0a0a,0 2px 6px rgba(0,0,0,.4);transition:transform .35s ease,background .2s ease,box-shadow .2s ease}
+.mk.auto{background:transparent!important;border:none!important;box-shadow:none!important}
+.auto-mk{width:36px;height:36px;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;filter:drop-shadow(0 2px 3px rgba(0,0,0,.35));pointer-events:none}
+.auto-mk.has-ad{width:160px;height:72px}
+.auto-mk.sel{filter:drop-shadow(0 0 0 2px #0a0a0a) drop-shadow(0 2px 6px rgba(0,0,0,.45))}
+.mk.Stale .auto-mk,.mk.Offline .auto-mk{opacity:.55}
+.auto-mk svg{display:block;overflow:visible;transform-origin:50% 70%}
+/* Zomato-style “now playing” chip above the live auto marker */
+.auto-ad-bubble{
+  max-width:150px;
+  margin:0 0 4px;
+  padding:4px 8px;
+  border-radius:8px;
+  background:#111;
+  color:#fff;
+  font:600 11px/1.25 system-ui,sans-serif;
+  display:flex;align-items:center;gap:6px;
+  box-shadow:0 2px 8px rgba(0,0,0,.35);
+  white-space:nowrap;
+}
+.auto-ad-dot{width:7px;height:7px;border-radius:50%;background:#22c55e;flex:0 0 auto;animation:p 1.4s infinite}
+.auto-ad-text{overflow:hidden;text-overflow:ellipsis}
 /* CP-56: soft pulse while a CMS GPS marker is Online / moving */
 .mk.Online span{animation:mk-live 1.6s ease-in-out infinite}
 @keyframes mk-live{0%,100%{transform:scale(1)}50%{transform:scale(1.12)}}

@@ -200,7 +200,7 @@ async function refreshGpsFromSupabase() {
       return;
     }
     for (const row of data || []) {
-      putGps(normalizeGpsRow(row));
+      mergeGpsFromSupabase(row);
     }
   } catch (err) {
     console.warn(
@@ -291,6 +291,10 @@ function normalizeGpsRow(row) {
       row.speed_kmh == null || row.speed_kmh === ""
         ? null
         : Number(row.speed_kmh),
+    heading_deg:
+      row.heading_deg == null || row.heading_deg === ""
+        ? null
+        : Number(row.heading_deg),
     recorded_at: row.recorded_at || null,
     updated_at: row.updated_at || new Date().toISOString(),
     tracking_active: row.tracking_active !== false,
@@ -302,7 +306,14 @@ function normalizeGpsRow(row) {
     current_ad_media_url: row.current_ad_media_url
       ? String(row.current_ad_media_url)
       : null,
-    current_ad_updated_at: row.current_ad_updated_at || null
+    current_ad_updated_at: row.current_ad_updated_at || null,
+    cms_session_active:
+      row.cms_session_active == null ? null : !!row.cms_session_active,
+    cms_session_updated_at: row.cms_session_updated_at || null,
+    last_ingest_at: row.last_ingest_at || row.updated_at || null,
+    stream_seq: row.stream_seq != null ? Number(row.stream_seq) : null,
+    tracking_session_id: row.tracking_session_id || null,
+    location_source: row.location_source || null
   };
 }
 
@@ -312,13 +323,63 @@ async function initCmsGps() {
   await refreshGpsFromSupabase();
 }
 
+/** Don't hit Supabase on every 1s Live poll — memory is updated by Nest ingest. */
+const LIVE_SUPABASE_REFRESH_MS = 15_000;
+let lastLiveGpsRefreshAt = 0;
+
+function gpsRowTimeMs(row) {
+  if (!row) return 0;
+  const raw =
+    row.last_ingest_at || row.updated_at || row.recorded_at || 0;
+  const t = Date.parse(raw);
+  return Number.isFinite(t) ? t : 0;
+}
+
+/**
+ * Apply a Supabase GPS row without clobbering a newer Nest→Admin ingest in memory.
+ * Also keep location_source / session fields when the DB row is missing them.
+ */
+function mergeGpsFromSupabase(row) {
+  const next = normalizeGpsRow(row);
+  if (!next.auto_number_norm) return;
+  const prev = gpsByAuto.get(next.auto_number_norm);
+  if (prev && gpsRowTimeMs(prev) > gpsRowTimeMs(next)) {
+    // Memory is fresher (just ingested) — keep it; optionally fill gaps only.
+    if (!prev.location_source && next.location_source) {
+      putGps({ ...prev, location_source: next.location_source });
+    }
+    return;
+  }
+  if (prev) {
+    if (!next.location_source && prev.location_source) {
+      next.location_source = prev.location_source;
+    }
+    if (!next.tracking_session_id && prev.tracking_session_id) {
+      next.tracking_session_id = prev.tracking_session_id;
+    }
+    if (
+      next.cms_session_active == null &&
+      prev.cms_session_active != null
+    ) {
+      next.cms_session_active = prev.cms_session_active;
+      next.cms_session_updated_at = prev.cms_session_updated_at || null;
+    }
+  }
+  putGps(next);
+}
+
 async function refreshLiveGps() {
   ensureSeeded();
   if (supabaseAvailable === false) return;
+  const now = Date.now();
+  if (now - lastLiveGpsRefreshAt < LIVE_SUPABASE_REFRESH_MS) {
+    return;
+  }
   if (gpsRefreshPromise) {
     await gpsRefreshPromise;
     return;
   }
+  lastLiveGpsRefreshAt = now;
   gpsRefreshPromise = refreshGpsFromSupabase();
   try {
     await gpsRefreshPromise;
@@ -414,6 +475,24 @@ function parseCoords(body) {
     }
   }
 
+  let heading_deg = null;
+  if (
+    body.heading != null ||
+    body.headingDeg != null ||
+    body.heading_deg != null
+  ) {
+    heading_deg = Number(
+      body.heading != null
+        ? body.heading
+        : body.headingDeg != null
+          ? body.headingDeg
+          : body.heading_deg
+    );
+    if (!Number.isFinite(heading_deg) || heading_deg < 0 || heading_deg > 360) {
+      return { error: "Invalid heading", code: 400 };
+    }
+  }
+
   const recordedRaw =
     body.recordedAt || body.recorded_at || body.timestamp || null;
   let recordedAt = recordedRaw ? new Date(recordedRaw) : new Date();
@@ -431,13 +510,29 @@ function parseCoords(body) {
     return { error: 'source must be "device_gps"', code: 400 };
   }
 
+  let tracking_session_id = null;
+  const sessionRaw =
+    body.trackingSessionId || body.tracking_session_id || null;
+  if (sessionRaw != null && String(sessionRaw).trim()) {
+    tracking_session_id = String(sessionRaw).trim().slice(0, 64);
+  }
+
+  let location_source = null;
+  const locSrc = body.locationSource || body.location_source || null;
+  if (locSrc != null && String(locSrc).trim()) {
+    location_source = String(locSrc).trim().slice(0, 32);
+  }
+
   return {
     lat,
     lng,
     accuracy_m,
     speed_kmh,
+    heading_deg,
     recordedAt: recordedAt.toISOString(),
-    deviceId: body.deviceId || body.device_id || null
+    deviceId: body.deviceId || body.device_id || null,
+    tracking_session_id,
+    location_source
   };
 }
 
@@ -475,7 +570,25 @@ function isStaleVsExisting(existing, recordedAtIso, body) {
   return incomingOrder < prevOrder;
 }
 
-function gpsUpsertPayload(row, withAd) {
+/**
+ * Build Supabase upsert body.
+ * @param {object} row
+ * @param {{ withAd?: boolean, withIngestMeta?: boolean, withSession?: boolean }} [opts]
+ *   withAd — current_ad_* columns (202603180002)
+ *   withIngestMeta — last_ingest_at / stream_seq (202611270001)
+ *   withSession — cms_session_* + tracking_session_id / location_source
+ */
+function gpsUpsertPayload(row, opts = true) {
+  // Legacy: gpsUpsertPayload(row, false) → core + ingest meta, no ad/session extras
+  const options =
+    typeof opts === "boolean"
+      ? { withAd: opts, withIngestMeta: true, withSession: opts }
+      : {
+          withAd: opts.withAd !== false,
+          withIngestMeta: opts.withIngestMeta !== false,
+          withSession: opts.withSession !== false
+        };
+
   const base = {
     auto_number_norm: row.auto_number_norm,
     admin_vehicle_id: row.admin_vehicle_id,
@@ -487,12 +600,27 @@ function gpsUpsertPayload(row, withAd) {
     lng: row.lng,
     accuracy_m: row.accuracy_m,
     speed_kmh: row.speed_kmh,
+    heading_deg: row.heading_deg != null ? row.heading_deg : null,
     recorded_at: row.recorded_at,
     updated_at: row.updated_at,
     tracking_active: row.tracking_active,
     source: "device_gps"
   };
-  if (!withAd) return base;
+
+  if (options.withIngestMeta) {
+    base.last_ingest_at = row.last_ingest_at || row.updated_at || null;
+    base.stream_seq = row.stream_seq != null ? row.stream_seq : null;
+  }
+
+  if (options.withSession) {
+    base.tracking_session_id = row.tracking_session_id || null;
+    base.location_source = row.location_source || null;
+    base.cms_session_active =
+      row.cms_session_active == null ? null : !!row.cms_session_active;
+    base.cms_session_updated_at = row.cms_session_updated_at || null;
+  }
+
+  if (!options.withAd) return base;
   return {
     ...base,
     current_ad_id: row.current_ad_id,
@@ -502,57 +630,271 @@ function gpsUpsertPayload(row, withAd) {
   };
 }
 
+function isMissingColumnError(error) {
+  const msg = (error && error.message) || "";
+  return /schema cache|could not find .* column|column .* does not exist/i.test(
+    msg
+  );
+}
+
+function persistGpsLocal(row) {
+  const rows = new Map(gpsByAuto);
+  rows.set(row.auto_number_norm, row);
+  if (!writeJsonFile(GPS_FILE, [...rows.values()])) {
+    throw new Error("CMS GPS could not be persisted to the local data file");
+  }
+  putGps(row);
+  return { persisted: "local" };
+}
+
+/**
+ * History sampling: record real GPS only.
+ * First fix always stored (so routes are not stuck at 0/1 points).
+ * Later fixes when the vehicle moved enough OR enough time passed with a small
+ * move (avoids 1-point routes while stationary jitter).
+ * Android phones often report 50–200 m accuracy indoors — do not drop those
+ * entirely or Admin never builds a travelled route.
+ */
+const HISTORY_MIN_MOVE_M = 5;
+const HISTORY_TIME_MOVE_M = 2;
+const HISTORY_MIN_INTERVAL_MS = 5_000;
+/** Prefer samples within this accuracy; first fix may be looser. */
+const HISTORY_MAX_ACCURACY_M = 250;
+/** Reject only clearly unusable fixes (cell-tower grade). */
+const HISTORY_HARD_MAX_ACCURACY_M = 500;
+const lastHistoryByAuto = new Map();
+
+function haversineM(aLat, aLng, bLat, bLng) {
+  const toRad = d => (d * Math.PI) / 180;
+  const dLat = toRad(bLat - aLat);
+  const dLng = toRad(bLng - aLng);
+  const lat1 = toRad(aLat);
+  const lat2 = toRad(bLat);
+  const h =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLng / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+/**
+ * Append-only travelled route sample. Never invents points.
+ * Only updates the in-memory throttle after a successful write.
+ */
+async function appendGpsHistory(row) {
+  if (
+    row == null ||
+    row.lat == null ||
+    row.lng == null ||
+    !row.auto_number_norm ||
+    row.tracking_active === false
+  ) {
+    return { written: false, reason: "skip_inactive_or_invalid" };
+  }
+
+  const key = row.auto_number_norm;
+  const prev = lastHistoryByAuto.get(key);
+  const recordedMs = Date.parse(row.recorded_at || row.updated_at || 0);
+  const at = Number.isFinite(recordedMs) ? recordedMs : Date.now();
+  const acc =
+    row.accuracy_m != null && Number.isFinite(Number(row.accuracy_m))
+      ? Number(row.accuracy_m)
+      : null;
+
+  // Hard reject unusable GPS; allow first fix up to hard max so route can start
+  if (acc != null && acc > HISTORY_HARD_MAX_ACCURACY_M) {
+    return { written: false, reason: "poor_accuracy" };
+  }
+  if (prev && acc != null && acc > HISTORY_MAX_ACCURACY_M) {
+    // Keep recording if the vehicle clearly moved (poor accuracy but real travel)
+    const movedProbe = haversineM(prev.lat, prev.lng, row.lat, row.lng);
+    if (movedProbe < 30) {
+      return { written: false, reason: "poor_accuracy" };
+    }
+  }
+
+  if (prev) {
+    const moved = haversineM(prev.lat, prev.lng, row.lat, row.lng);
+    const dt = at - prev.at;
+    // Exact duplicate fix
+    if (moved < 0.5) {
+      return { written: false, reason: "duplicate" };
+    }
+    const enoughMove = moved >= HISTORY_MIN_MOVE_M;
+    const timedMove = moved >= HISTORY_TIME_MOVE_M && dt >= HISTORY_MIN_INTERVAL_MS;
+    if (!enoughMove && !timedMove) {
+      return { written: false, reason: "throttled" };
+    }
+  }
+
+  const sample = {
+    auto_number_norm: row.auto_number_norm,
+    admin_vehicle_id: row.admin_vehicle_id || null,
+    admin_device_id: row.admin_device_id || null,
+    device_id: row.device_id || null,
+    lat: row.lat,
+    lng: row.lng,
+    accuracy_m: row.accuracy_m != null ? row.accuracy_m : null,
+    speed_kmh: row.speed_kmh != null ? row.speed_kmh : null,
+    heading_deg: row.heading_deg != null ? row.heading_deg : null,
+    recorded_at: row.recorded_at || row.updated_at || new Date().toISOString(),
+    source: "device_gps",
+    tracking_session_id: row.tracking_session_id || null,
+    location_source: row.location_source || null
+  };
+
+  const sb = getSupabase();
+  if (!sb) {
+    // Local-only: keep throttle memory so UI session trails still work
+    lastHistoryByAuto.set(key, { lat: row.lat, lng: row.lng, at });
+    return { written: false, reason: "no_supabase" };
+  }
+  try {
+    const { error } = await sb
+      .from("cms_admin_vehicle_gps_history")
+      .insert(sample);
+    if (error) {
+      if (!/schema cache|does not exist|relation/i.test(error.message)) {
+        console.warn("gps history insert skipped:", error.message);
+      }
+      return { written: false, reason: error.message };
+    }
+    lastHistoryByAuto.set(key, { lat: row.lat, lng: row.lng, at });
+    return { written: true };
+  } catch (err) {
+    console.warn(
+      "gps history insert error:",
+      err instanceof Error ? err.message : String(err)
+    );
+    return {
+      written: false,
+      reason: err instanceof Error ? err.message : String(err)
+    };
+  }
+}
+
+async function listGpsHistory(autoNumberNorm, { limit = 200 } = {}) {
+  const auto = normalizeAutoNumber(autoNumberNorm);
+  if (!auto) return { points: [], error: "autoNumber required" };
+  const sb = getSupabase();
+  if (!sb) return { points: [], note: "history requires Supabase" };
+  const capped = Math.min(500, Math.max(10, Number(limit) || 200));
+  const { data, error } = await sb
+    .from("cms_admin_vehicle_gps_history")
+    .select(
+      "lat, lng, accuracy_m, speed_kmh, heading_deg, recorded_at, tracking_session_id, location_source"
+    )
+    .eq("auto_number_norm", auto)
+    .order("recorded_at", { ascending: true })
+    .limit(capped);
+  if (error) {
+    if (/schema cache|does not exist|relation/i.test(error.message)) {
+      return {
+        points: [],
+        note:
+          "Apply admin/sql/202611250003_cms_admin_gps_heading_history.sql and 202611250004_cms_admin_gps_tracking_session.sql"
+      };
+    }
+    return { points: [], error: error.message };
+  }
+  return {
+    points: (data || []).map(p => ({
+      lat: p.lat,
+      lng: p.lng,
+      accuracyM: p.accuracy_m,
+      speedKmh: p.speed_kmh,
+      headingDeg: p.heading_deg,
+      recordedAt: p.recorded_at,
+      trackingSessionId: p.tracking_session_id || null,
+      locationSource: p.location_source || null
+    }))
+  };
+}
+
 async function persistGpsRow(row) {
   const sb = getSupabase();
   if (!sb) {
     if (process.env.VERCEL) {
       throw new Error("CMS GPS persistence requires configured Admin Supabase");
     }
-    const rows = new Map(gpsByAuto);
-    rows.set(row.auto_number_norm, row);
-    if (!writeJsonFile(GPS_FILE, [...rows.values()])) {
-      throw new Error("CMS GPS could not be persisted to the local data file");
-    }
-    putGps(row);
-    return { persisted: "local" };
+    return persistGpsLocal(row);
   }
 
-  try {
-    let { error } = await sb
-      .from("cms_admin_vehicle_gps")
-      .upsert(gpsUpsertPayload(row, true), { onConflict: "auto_number_norm" });
+  const attempts = [
+    {
+      payload: gpsUpsertPayload(row, {
+        withAd: true,
+        withIngestMeta: true,
+        withSession: true
+      }),
+      warning: null
+    },
+    {
+      payload: gpsUpsertPayload(row, {
+        withAd: false,
+        withIngestMeta: true,
+        withSession: true
+      }),
+      warning:
+        "Optional GPS columns missing — apply admin/sql migrations (memory still has full row)"
+    },
+    {
+      payload: gpsUpsertPayload(row, {
+        withAd: false,
+        withIngestMeta: false,
+        withSession: false
+      }),
+      warning:
+        "last_ingest_at/stream_seq (or related) missing — apply admin/sql/202611270001_cms_admin_gps_ingest_meta.sql (Live still updated in memory)"
+    }
+  ];
 
-    // Columns missing until 202603180002 applied — retry GPS-only.
-    if (
-      error &&
-      (/current_ad_/i.test(error.message || "") ||
-        /column/i.test(error.message || ""))
-    ) {
-      const retry = await sb
+  try {
+    let lastError = null;
+    for (const attempt of attempts) {
+      const { error } = await sb
         .from("cms_admin_vehicle_gps")
-        .upsert(gpsUpsertPayload(row, false), {
-          onConflict: "auto_number_norm"
-        });
-      error = retry.error;
+        .upsert(attempt.payload, { onConflict: "auto_number_norm" });
       if (!error) {
         putGps(row);
         writeJsonFile(GPS_FILE, [...gpsByAuto.values()]);
+        return attempt.warning
+          ? { persisted: "supabase", warning: attempt.warning }
+          : { persisted: "supabase" };
+      }
+      lastError = error;
+      if (!isMissingColumnError(error)) break;
+    }
+
+    // Local/dev: keep Live working even when Supabase schema lags migrations.
+    if (!process.env.VERCEL) {
+      const local = persistGpsLocal(row);
+      return {
+        ...local,
+        warning: `Supabase GPS upsert failed (${
+          lastError && lastError.message
+        }); wrote local/memory so Live Monitoring still updates`
+      };
+    }
+
+    throw new Error(
+      `cms_admin_vehicle_gps upsert failed: ${
+        lastError && lastError.message
+      }`
+    );
+  } catch (err) {
+    if (!process.env.VERCEL && !(err && /could not be persisted/i.test(err.message || ""))) {
+      try {
+        const local = persistGpsLocal(row);
         return {
-          persisted: "supabase",
-          warning:
-            "current_ad columns missing — apply admin/sql/202603180002_cms_admin_gps_current_ad.sql (memory still has ad)"
+          ...local,
+          warning: `CMS GPS Supabase persistence failed: ${
+            err instanceof Error ? err.message : String(err)
+          }; wrote local/memory so Live Monitoring still updates`
         };
+      } catch (_) {
+        /* fall through */
       }
     }
-
-    if (error) {
-      throw new Error(`cms_admin_vehicle_gps upsert failed: ${error.message}`);
-    }
-
-    putGps(row);
-    writeJsonFile(GPS_FILE, [...gpsByAuto.values()]);
-    return { persisted: "supabase" };
-  } catch (err) {
     throw new Error(
       `CMS GPS Supabase persistence failed: ${
         err instanceof Error ? err.message : String(err)
@@ -778,6 +1120,7 @@ async function upsertFromCms(db, body) {
     lng: coords.lng,
     accuracy_m: coords.accuracy_m,
     speed_kmh: coords.speed_kmh,
+    heading_deg: coords.heading_deg,
     recorded_at: coords.recordedAt,
     updated_at: now,
     last_ingest_at:
@@ -785,10 +1128,27 @@ async function upsertFromCms(db, body) {
     stream_seq: Number.isFinite(streamSeq) ? streamSeq : null,
     tracking_active: body.trackingActive !== false,
     source: "device_gps",
-    ...ad
+    tracking_session_id: coords.tracking_session_id,
+    location_source: coords.location_source,
+    ...ad,
+    cms_session_active:
+      body.cmsSessionActive === true
+        ? true
+        : body.cmsSessionActive === false
+          ? false
+          : existing && existing.cms_session_active != null
+            ? existing.cms_session_active
+            : null,
+    cms_session_updated_at:
+      body.cmsSessionActive === true || body.cmsSessionActive === false
+        ? now
+        : existing
+          ? existing.cms_session_updated_at || null
+          : null
   };
 
   const persist = await persistGpsRow(row);
+  await appendGpsHistory(row);
 
   const ageMs = Date.now() - Date.parse(row.updated_at);
   const threshold = onlineThresholdMs();
@@ -844,7 +1204,9 @@ async function stopFromCms(body) {
     current_ad_id: null,
     current_ad_title: null,
     current_ad_media_url: null,
-    current_ad_updated_at: now
+    current_ad_updated_at: now,
+    cms_session_active: false,
+    cms_session_updated_at: now
   };
 
   const persist = await persistGpsRow(row);
@@ -853,6 +1215,46 @@ async function stopFromCms(body) {
     ok: true,
     autoNumber: resolved.autoNorm,
     trackingActive: false,
+    ...persist
+  };
+}
+
+/**
+ * CMS OTP logout: clear Now playing + mark CMS session logged out.
+ * Does NOT set tracking_active=false — native FGS may keep posting.
+ */
+async function sessionLogoutFromCms(body) {
+  const resolved = resolveLink(body || {});
+  if (resolved.error) return resolved;
+
+  const existing = gpsByAuto.get(resolved.autoNorm);
+  if (!existing) {
+    return {
+      ok: true,
+      autoNumber: resolved.autoNorm,
+      cmsSessionActive: false,
+      missing: true
+    };
+  }
+
+  const now = new Date().toISOString();
+  const row = {
+    ...existing,
+    current_ad_id: null,
+    current_ad_title: null,
+    current_ad_media_url: null,
+    current_ad_updated_at: now,
+    cms_session_active: false,
+    cms_session_updated_at: now
+    // keep tracking_active, lat/lng, last GPS timestamps
+  };
+
+  const persist = await persistGpsRow(row);
+  return {
+    ok: true,
+    autoNumber: resolved.autoNorm,
+    cmsSessionActive: false,
+    trackingActive: row.tracking_active !== false,
     ...persist
   };
 }
@@ -883,13 +1285,16 @@ function listFleet() {
           lng: r.lng,
           accuracyM: r.accuracy_m,
           speedKmh: r.speed_kmh,
+          headingDeg: r.heading_deg != null ? r.heading_deg : null,
           recordedAt: r.recorded_at,
           lastUpdated: r.updated_at,
           trackingActive: r.tracking_active,
           online: !stale,
           stale,
           ageMs: Number.isFinite(age) ? age : null,
-          source: r.source
+          source: r.source,
+          trackingSessionId: r.tracking_session_id || null,
+          locationSource: r.location_source || null
         };
       }),
     links: [...linkByAuto.values()],
@@ -1060,7 +1465,9 @@ module.exports = {
   refreshLiveGps,
   upsertFromCms,
   stopFromCms,
+  sessionLogoutFromCms,
   listFleet,
+  listGpsHistory,
   liveFixForDevice,
   isCmsManagedDevice,
   liveSimDisabled,
@@ -1069,5 +1476,7 @@ module.exports = {
   ingestKeyConfigured,
   resolveLink,
   upsertLinkRow,
-  deactivateLink
+  deactivateLink,
+  /** Exported for Flutter / Nest ingest contract tests (Phase 8). */
+  parseCoords
 };

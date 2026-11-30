@@ -48,6 +48,29 @@ const COMMAND_STATUSES = [
   "expired"
 ];
 
+/** New registrations / edits may only use these device types. */
+const DEVICE_TYPES = ["display", "other"];
+/** Historical values still returned for existing rows (read-only / display). */
+const LEGACY_DEVICE_TYPES = ["tablet", "android_player"];
+
+function normalizeDeviceType(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+}
+
+function assertWritableDeviceType(raw) {
+  const deviceType = normalizeDeviceType(raw || "display") || "display";
+  if (!DEVICE_TYPES.includes(deviceType)) {
+    throw E(
+      400,
+      "Device type must be Display or Other"
+    );
+  }
+  return deviceType;
+}
+
 const mqttAdapter = require("./dm-mqtt-adapter");
 
 function normalizeLifecycle(status) {
@@ -487,6 +510,7 @@ function publicDevice(device, now) {
           /* secret never included */
         }
       : null,
+    campaignEligible: lifecycle === "active" || lifecycle === "activated",
     needingAttention:
       health === "warning" ||
       health === "critical" ||
@@ -596,14 +620,44 @@ function activeVehicleConflict(vehicleNo, exceptPk) {
   );
 }
 
+/** Clear vehicle from a device so another device can own it (1 active device per vehicle). */
+async function releaseVehicleOwnership(device, au, reason) {
+  if (!device || !device.vehicle_no) return null;
+  const now = new Date().toISOString();
+  const prevVehicle = device.vehicle_no;
+  const open = (store.assignments || []).find(
+    a => a.device_pk === device.id && !a.unassigned_at
+  );
+  if (open) {
+    open.unassigned_at = now;
+    open.assignment_status = "ended";
+    await updateRows(
+      "admin_dm_assignments",
+      { id: open.id },
+      { unassigned_at: now, assignment_status: "ended" }
+    );
+  }
+  device.vehicle_no = null;
+  device.vehicle_id = null;
+  device.updated_at = now;
+  logActivity(
+    device,
+    "vehicle_reassigned",
+    "Unassigned from " + prevVehicle + (reason ? " (" + reason + ")" : ""),
+    au && au.name
+  );
+  await upsertRow("admin_dm_devices", device);
+  return prevVehicle;
+}
+
 async function registerDevice(body, au, db) {
   const name = String(body.name || "").trim();
   if (!name) throw E(400, "Device name is required");
   if (name.length > 120) throw E(400, "Device name is too long");
 
-  const deviceType = String(body.deviceType || body.device_type || "display")
-    .trim()
-    .slice(0, 60);
+  const deviceType = assertWritableDeviceType(
+    body.deviceType != null ? body.deviceType : body.device_type
+  );
   const platform = String(body.platform || "unknown")
     .trim()
     .slice(0, 60);
@@ -623,15 +677,18 @@ async function registerDevice(body, au, db) {
   if (vehicleNo != null) vehicleNo = String(vehicleNo).trim() || null;
 
   let vehicleId = null;
+  let replacedDeviceId = null;
   if (vehicleNo) {
     const v = (db.vehicles || []).find(x => x.no === vehicleNo);
     if (!v) throw E(400, "Vehicle not found. Add the vehicle first.");
     vehicleId = String(v.id);
     const conflict = activeVehicleConflict(vehicleNo, null);
     if (conflict) {
-      throw E(
-        409,
-        "Vehicle already has an active device (" + conflict.device_id + ")"
+      replacedDeviceId = conflict.device_id;
+      await releaseVehicleOwnership(
+        conflict,
+        au,
+        "replaced by new registration"
       );
     }
   }
@@ -738,7 +795,8 @@ async function registerDevice(body, au, db) {
       expiresAt: cred.expires_at,
       note: "Copy now — secret is shown only once and never stored in plaintext"
     },
-    markerDirty
+    markerDirty,
+    replacedDeviceId
   };
 }
 
@@ -752,11 +810,14 @@ async function assignVehicle(device, body, au, db) {
   const v = (db.vehicles || []).find(x => x.no === vehicleNo);
   if (!v) throw E(400, "Vehicle not found. Add the vehicle first.");
 
+  let replacedDeviceId = null;
   const conflict = activeVehicleConflict(vehicleNo, device.id);
   if (conflict) {
-    throw E(
-      409,
-      "Vehicle already has an active device (" + conflict.device_id + ")"
+    replacedDeviceId = conflict.device_id;
+    await releaseVehicleOwnership(
+      conflict,
+      au,
+      "replaced by " + device.device_id
     );
   }
 
@@ -804,7 +865,9 @@ async function assignVehicle(device, body, au, db) {
   logActivity(
     device,
     "vehicle_assigned",
-    "Assigned to " + vehicleNo,
+    "Assigned to " +
+      vehicleNo +
+      (replacedDeviceId ? " (moved from " + replacedDeviceId + ")" : ""),
     au.name
   );
 
@@ -813,7 +876,8 @@ async function assignVehicle(device, body, au, db) {
   persistLocal();
   return {
     device: publicDevice(device),
-    markerDirty: !!link.markerDirty || link.created
+    markerDirty: !!link.markerDirty || link.created,
+    replacedDeviceId
   };
 }
 
@@ -946,9 +1010,9 @@ function patchDevice(device, body, au) {
     device.name = name.slice(0, 120);
   }
   if (body.deviceType != null || body.device_type != null) {
-    device.device_type = String(body.deviceType || body.device_type)
-      .trim()
-      .slice(0, 60);
+    device.device_type = assertWritableDeviceType(
+      body.deviceType != null ? body.deviceType : body.device_type
+    );
   }
   if (body.platform != null) {
     device.platform = String(body.platform).trim().slice(0, 60);
@@ -1102,6 +1166,11 @@ function overview() {
   const now = Date.now();
   const rows = (store.devices || []).map(d => publicDevice(d, now));
   const count = pred => rows.filter(pred).length;
+  const campaignEligible = count(
+    r =>
+      (r.lifecycleStatus === "activated" || r.lifecycleStatus === "active") &&
+      r.lifecycleStatus !== "maintenance"
+  );
   return {
     total: rows.length,
     activated: count(
@@ -1111,16 +1180,26 @@ function overview() {
     transport: mqttAdapter.describe(),
     online: count(r => r.connectionStatus === "online"),
     offline: count(r => r.connectionStatus === "offline"),
+    unknownConnection: count(r => r.connectionStatus === "unknown"),
     maintenance: count(r => r.lifecycleStatus === "maintenance"),
     needingAttention: count(r => r.needingAttention),
     unassigned: count(r => !r.vehicleNo),
+    assignedToVehicle: count(r => !!r.vehicleNo),
+    available: count(
+      r =>
+        (r.lifecycleStatus === "active" || r.lifecycleStatus === "activated") &&
+        !!r.vehicleNo
+    ),
+    campaignEligible,
+    faulty: count(r => r.healthStatus === "critical"),
     suspended: count(r => r.lifecycleStatus === "suspended"),
     revoked: count(r => r.lifecycleStatus === "revoked"),
     registered: count(r => r.lifecycleStatus === "registered"),
     offlineTimeoutSec: offlineTimeoutSec(),
     heartbeatIntervalSec: heartbeatIntervalSec(),
     source: "admin_dm",
-    note: "Online counts use device heartbeats only — not phone GPS"
+    mqttRealtime: false,
+    note: "Online/offline from persisted heartbeats only — not phone GPS. MQTT adapter is a stub; REST heartbeat is authoritative."
   };
 }
 
@@ -2035,6 +2114,10 @@ module.exports = {
   LIFECYCLE,
   COMMAND_TYPES,
   COMMAND_STATUSES,
+  DEVICE_TYPES,
+  LEGACY_DEVICE_TYPES,
+  normalizeDeviceType,
+  assertWritableDeviceType,
   offlineTimeoutSec,
   heartbeatIntervalSec,
   mqttAdapter,

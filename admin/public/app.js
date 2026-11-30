@@ -110,20 +110,21 @@ const S = {
   partners: { t: "Drivers & Partners", add: "Add partner", def: { status: "Active" }, f: [["name", "Name"], ["phone", "Phone", "tel"], ["vehicle", "Vehicle no.", vehOpts], ["status", "Status", ["Active", "Pending", "Inactive"]]] },
   vehicles: { t: "Vehicles", add: "Add vehicle", def: { status: "Active" }, f: [["no", "Vehicle no."], ["owner", "Owner name"], ["phone", "Operator phone (required for live OTP; optional only for configured demo vehicles or partner fallback)", "tel"], ["area", "Area (Bengaluru)", () => META.areas], ["status", "Status", ST]] },
   devices: { t: "Device Management", add: "Register device", def: { status: "Online" }, f: [["dev", "Device ID"], ["vehicle", "Vehicle no.", vehOpts], ["status", "Status", ["Online", "Offline", "Maintenance"]], ["seen", "Last seen", "ago"]] },
-  campaigns: { t: "Campaigns", add: "Create campaign", def: { status: "Pending" }, tabs: ["All", "Pending", "Approved", "Rejected"], tabKey: "status", f: [["name", "Campaign name"], ["adv", "Advertiser", advOpts], ["start", "Start date", "date"], ["end", "End date", "date"], ["status", "Status", APP]] },
+  campaigns: { t: "Legacy Demo Campaigns", add: "Add demo campaign", def: { status: "Pending" }, tabs: ["All", "Pending", "Approved", "Rejected"], tabKey: "status", f: [["name", "Campaign name"], ["adv", "Advertiser", advOpts], ["start", "Start date", "date"], ["end", "End date", "date"], ["status", "Status", APP]] },
   inventory: { t: "Inventory & Pricing", add: "Add package", def: { status: "Active" }, f: [["name", "Package name"], ["dur", "Duration", ["1 week", "1 month", "3 months", "6 months", "1 year"]], ["price", "Price (₹)", "money"], ["status", "Status", ST]] },
   billing: { t: "Billing & Payments", add: "Add transaction", def: { status: "Pending", type: "Transactions" }, tabs: ["Transactions", "Invoices", "Payouts"], tabKey: "type", tabsOnly: 1, export: 1, f: [["date", "Date", "date"], ["desc", "Description"], ["adv", "Advertiser", () => ["Platform", ...advOpts()]], ["amount", "Amount (₹)", "money"], ["type", "Type", ["Transactions", "Invoices", "Payouts"]], ["status", "Status", ["Paid", "Pending", "Failed"]]] },
   support: { t: "Support", add: "New ticket", def: { status: "Open", prio: "Medium" }, f: [["subj", "Subject"], ["user", "User"], ["prio", "Priority", ["High", "Medium", "Low"]], ["status", "Status", ["Open", "In progress", "Resolved", "Closed"]]] },
   audit: { t: "Audit Logs", ro: 1, f: [["action", "Action"], ["user", "User"], ["at", "Date & time", "datetime"], ["ip", "IP address"]] }
 };
-const LABEL = { clientlogins: "Client Logins", dashboard: "Dashboard", live: "Live Monitoring", cmsotp: "CMS OTP Inbox", analytics: "Analytics & Reports", delivery: "Campaign Delivery", settings: "Settings" };
+const LABEL = { clientlogins: "Client Logins", dashboard: "Dashboard", live: "Live Monitoring", cmsotp: "CMS OTP Inbox", analytics: "Analytics & Reports", delivery: "Campaign Delivery", verification: "Advertiser Verification", settings: "Settings" };
 const CT = { campaigns: "My Campaigns", inventory: "Ad Packages", billing: "Billing & Invoices", support: "Support" };
 const title = k => (PORTAL === "client" && CT[k]) || (S[k] && S[k].t) || LABEL[k];
-const ICON = { clientlogins: "login", dashboard: "home", users: "users", advertisers: "mega", partners: "idcard", vehicles: "car", devices: "monitor", campaigns: "flag", delivery: "radio", inventory: "tag", live: "radio", cmsotp: "shield", analytics: "bars", billing: "card", settings: "sliders", support: "life", audit: "shield" };
+const ICON = { clientlogins: "login", dashboard: "home", users: "users", advertisers: "mega", partners: "idcard", vehicles: "car", devices: "monitor", campaigns: "flag", delivery: "radio", verification: "shield", inventory: "tag", live: "radio", cmsotp: "shield", analytics: "bars", billing: "card", settings: "sliders", support: "life", audit: "shield" };
 const GROUPS = {
-  admin: [["Overview", ["dashboard", "clientlogins", "cmsotp"]], ["Management", ["users", "advertisers", "partners", "vehicles", "devices"]], ["Advertising", ["campaigns", "delivery", "inventory", "live", "analytics"]], ["Finance", ["billing"]], ["System", ["settings", "support", "audit"]]],
+  admin: [["Overview", ["dashboard", "clientlogins", "cmsotp"]], ["Management", ["users", "advertisers", "verification", "partners", "vehicles", "devices"]], ["Advertising", ["campaigns", "delivery", "inventory", "live", "analytics"]], ["Finance", ["billing"]], ["System", ["settings", "support", "audit"]]],
   client: [["Overview", ["dashboard"]], ["Advertising", ["campaigns", "inventory"]], ["Finance", ["billing"]], ["Help", ["support"]]]
 };
+const VERIFY_LABEL = { under_review: "Pending", verified: "Verified", rejected: "Rejected" };
 const HIDECOL = { billing: ["adv"], campaigns: ["adv"], support: ["user"] }, FORMHIDE = { campaigns: ["adv", "status"], support: ["user", "status"] };
 /** Server validates whether a blank vehicle phone is allowed for this record. */
 const isOptional = (k, key) => k === "vehicles" && key === "phone";
@@ -135,14 +136,14 @@ const canAdd = k => { if (S[k].ro || VIEW) return false; if (PORTAL === "client"
 const canRow = (k, r) => VIEW ? false : PORTAL === "client" ? k === "campaigns" && r.status === "Pending" : canAdd(k);
 
 /* ---------- Cells ---------- */
-const OK = ["Active", "Approved", "Online", "online", "activated", "healthy", "Paid", "Resolved", "running", "completed"], WARN = ["Pending", "Maintenance", "maintenance", "Medium", "In progress", "warning", "registered", "stale", "pending", "acknowledged", "unknown", "suspended"], BAD = ["Inactive", "Offline", "offline", "Rejected", "High", "Failed", "failed", "critical", "revoked", "expired", "stopped"];
+const OK = ["Active", "Approved", "Scheduled", "Verified", "Online", "online", "activated", "healthy", "Paid", "Resolved", "running", "completed", "Completed", "queued", "delivered"], WARN = ["Pending", "Pending Approval", "Allocating Devices", "Maintenance", "maintenance", "Medium", "In progress", "warning", "registered", "stale", "pending", "acknowledged", "unknown", "suspended", "Paused"], BAD = ["Inactive", "Offline", "offline", "Rejected", "High", "Failed", "failed", "critical", "revoked", "expired", "stopped", "cancelled", "Canceled", "Cancelled"];
 const badge = v => `<span class="b ${OK.includes(v) ? "ok" : WARN.includes(v) ? "warn" : BAD.includes(v) ? "bad" : ""}">${esc(v)}</span>`;
 const cell = (f, r) => {
   const [key, , type] = f, v = r[key];
   if (type === "date") return fdate(v); if (type === "datetime") return fdt(v); if (type === "money") return inr(v); if (type === "ago") return ago(r.lastSeenAt);
   return ["status", "role", "prio"].includes(key) ? badge(v) : esc(v);
 };
-const SI = { "Revenue (paid)": "card", "Total campaigns": "flag", "Active devices": "monitor", "Active partners": "idcard", Impressions: "bars", Clicks: "radio", CTR: "flag", Revenue: "card", "My campaigns": "flag", Approved: "shield", "Pending review": "bell", "Total paid": "card", "Total Devices": "monitor", "Activated Devices": "check", "Online Devices": "radio", "Offline Devices": "monitor", "Devices Under Maintenance": "sliders", "Devices Requiring Attention": "bell", "Unassigned Devices": "tag", "Suspended Devices": "shield" };
+const SI = { "Revenue (paid)": "card", "Total campaigns": "flag", "Active devices": "monitor", "Active partners": "idcard", Impressions: "bars", Clicks: "radio", CTR: "flag", Revenue: "card", "My campaigns": "flag", Approved: "shield", "Pending review": "bell", "Total paid": "card", "Total Devices": "monitor", "Activated Devices": "check", "Online Devices": "radio", "Offline Devices": "monitor", "Devices Under Maintenance": "sliders", "Devices Requiring Attention": "bell", "Unassigned Devices": "tag", "Suspended Devices": "shield", "Campaign-eligible": "check", "Faulty (critical health)": "bell", "Unknown connection": "monitor", "Vehicle-assigned": "tag" };
 /* Device Management UI state (player heartbeat registry — not Live phone GPS) */
 const dmState = {
   q: "", filter: "all", page: 1, vehicle: "", detailId: null,
@@ -297,13 +298,22 @@ function startDmLivePoll() {
     finally { dmState._pollInFlight = false; }
   }, 5000);
 }
+/** Human label for DM device types; keeps legacy tablet / android_player readable. */
+function dmDeviceTypeLabel(type) {
+  const key = String(type || "").trim().toLowerCase();
+  if (key === "display") return "Display";
+  if (key === "other") return "Other";
+  if (key === "tablet") return "Tablet";
+  if (key === "android_player") return "Android Player";
+  return type ? String(type) : "—";
+}
 function dmListRowsHtml(list) {
   if (!list) return "";
   return (list.items || []).map(d => `<tr data-did="${esc(d.id)}" tabindex="0" style="cursor:pointer">
       <td data-label="Device ID"><code>${esc(d.deviceId)}</code></td>
       <td data-label="Name">${esc(d.name)}</td>
       <td data-label="Vehicle">${esc(d.vehicleNo || "—")}</td>
-      <td data-label="Type">${esc(d.deviceType)}</td>
+      <td data-label="Type">${esc(dmDeviceTypeLabel(d.deviceType))}</td>
       <td data-label="Lifecycle">${badge(d.lifecycleStatus)}</td>
       <td data-label="Connection">${badge(d.connectionStatus)}</td>
       <td data-label="Last heartbeat">${d.lastHeartbeatAt ? ago(d.lastHeartbeatAt) : "—"}</td>
@@ -451,6 +461,12 @@ function paintDmShell(st, overview, list, opts) {
       ${stat("Unassigned Devices", o.unassigned)}
       ${stat("Suspended Devices", o.suspended)}
     </div>
+    <div class="grid g4" style="margin-bottom:14px">
+      ${stat("Campaign-eligible", o.available != null ? o.available : o.campaignEligible || 0)}
+      ${stat("Faulty (critical health)", o.faulty || 0)}
+      ${stat("Unknown connection", o.unknownConnection || 0)}
+      ${stat("Vehicle-assigned", o.assignedToVehicle != null ? o.assignedToVehicle : "—")}
+    </div>
     <div class="bar">
       <div class="sb">${ic("search")}<input id="dm-q" placeholder="Search devices…" value="${esc(prevQ)}" aria-label="Search devices"></div>
       <select id="dm-vehicle" style="max-width:180px;margin:0" aria-label="Vehicle filter">${vehOptsHtml}</select>
@@ -482,7 +498,7 @@ function dmRegisterModal(onDone) {
   openModal(`<h3>Register advertising device</h3>
     <form id="dmf">
       <label for="dm_name">Device name</label><input id="dm_name" required maxlength="120">
-      <label for="dm_type">Device type</label><select id="dm_type"><option>display</option><option>tablet</option><option>android_player</option><option>other</option></select>
+      <label for="dm_type">Device type</label><select id="dm_type"><option value="display" selected>Display</option><option value="other">Other</option></select>
       <label for="dm_model">Device model</label><input id="dm_model" maxlength="80">
       <label for="dm_mfr">Manufacturer</label><input id="dm_mfr" maxlength="80">
       <label for="dm_serial">Serial number</label><input id="dm_serial" maxlength="80">
@@ -562,7 +578,7 @@ async function dmOpenDetail(id, onBack, hint) {
   ${isRevoked ? `<p class="muted">This device is revoked and cannot be assigned. Register a new device instead.</p>` : ""}
   <div class="grid g2">
     <div class="card">${kv("Device information", [
-      ["Device ID", `<code>${esc(d.deviceId)}</code>`], ["Name", esc(d.name)], ["Type", esc(d.deviceType)],
+      ["Device ID", `<code>${esc(d.deviceId)}</code>`], ["Name", esc(d.name)], ["Type", esc(dmDeviceTypeLabel(d.deviceType))],
       ["Model", esc(d.deviceModel || "—")], ["Manufacturer", esc(d.manufacturer || "—")],
       ["Serial", esc(d.serialNumber || "—")], ["Hardware ID", esc(d.hardwareId || "—")],
       ["Firmware", esc(d.firmwareVersion || "—")], ["Player version", esc(d.playerVersion || d.appVersion || "—")],
@@ -632,13 +648,13 @@ async function dmOpenDetail(id, onBack, hint) {
   };
   if ($("#dm-assign")) $("#dm-assign").onclick = openDmAction(() => {
     const veh = (D.vehicles || []).map(v => `<option value="${esc(v.no)}">${esc(v.no)}</option>`).join("");
-    openModal(`<h3>Assign vehicle</h3><label>Vehicle</label><select id="av">${veh}</select><div class="merr" id="merr"></div><div class="row"><button class="btn ghost" id="cx">Cancel</button><button class="btn" id="ok">Assign</button></div>`);
+    openModal(`<h3>Assign vehicle</h3><p class="muted" style="margin:0 0 10px">If the vehicle is already on another device (including auto-mapped CMS devices), it will be moved to this device.</p><label>Vehicle</label><select id="av">${veh}</select><div class="merr" id="merr"></div><div class="row"><button class="btn ghost" id="cx">Cancel</button><button class="btn" id="ok">Assign</button></div>`);
     $("#cx").onclick = closeModal;
     $("#ok").onclick = async () => {
       try {
-        await API("POST", `/api/dm/devices/${encodeURIComponent(id)}/assign`, { vehicleNo: $("#av").value });
+        const out = await API("POST", `/api/dm/devices/${encodeURIComponent(id)}/assign`, { vehicleNo: $("#av").value });
         closeModal();
-        toast("Assigned");
+        toast(out && out.replacedDeviceId ? "Assigned (moved from " + out.replacedDeviceId + ")" : "Assigned");
         refresh().catch(() => {});
         dmOpenDetail(id, onBack, hint);
       } catch (e) { $("#merr").textContent = e.message; }
@@ -715,6 +731,34 @@ const stat = (l, v) => `<div class="card stat"><div class="si">${ic(SI[l] || "ba
 let lastFocus;
 function openModal(html) { lastFocus = document.activeElement; $("#modal").innerHTML = html; $("#mbg").classList.add("on"); const i = $("#modal input,#modal select,#modal button"); if (i) i.focus(); }
 function closeModal() { $("#mbg").classList.remove("on"); if (lastFocus && lastFocus.focus) lastFocus.focus(); }
+function openCampaignApproval(campaign, refresh) {
+  if (!campaign) { toast("Campaign details could not be loaded. Refresh and retry."); return; }
+  const count = Number(campaign.autosBooked) || 1;
+  openModal(`<h3>Approve and assign campaign?</h3>
+    <p>${esc(campaign.name)} requires ${count} vehicle${count === 1 ? "" : "s"}.</p>
+    <label for="cautos">Specific Auto Number(s) <span class="muted">(optional)</span></label>
+    <textarea id="cautos" rows="2" placeholder="${count === 1 ? "KA01AB1234" : "KA01AB1234, KA02CD5678"}"></textarea>
+    <small class="muted">Enter exactly ${count} registered Auto Number(s), comma-separated. Leave blank to assign eligible vehicles automatically.</small>
+    <p class="merr" id="merr" role="alert"></p>
+    <div class="row"><button class="btn ghost" id="cx">Cancel</button><button class="btn" id="ok">Approve & assign</button></div>`);
+  $("#cx").onclick = closeModal;
+  $("#ok").onclick = async () => {
+    const raw = ($("#cautos").value || "").trim();
+    const vehicleNumbers = raw ? raw.split(/[,\n]+/).map(value => value.trim()) : [];
+    try {
+      const result = await API(
+        "POST",
+        `/api/campaign-delivery/${encodeURIComponent(campaign.id)}/approve`,
+        vehicleNumbers.length ? { vehicleNumbers } : {}
+      );
+      closeModal();
+      toast(`Approved; ${result.selectedVehicles} vehicle(s) targeted.`);
+      await refresh();
+    } catch (error) {
+      $("#merr").textContent = error.message;
+    }
+  };
+}
 $("#mbg").addEventListener("mousedown", e => { if (e.target.id === "mbg") closeModal(); });
 document.addEventListener("keydown", e => { if (e.key === "Escape") { closeModal(); closeDrawer(); } });
 
@@ -836,11 +880,186 @@ const COL = ["var(--c1)", "var(--c2)", "var(--c3)"];
 
 /* ---------- Live monitoring (Phase 2: poll /api/live — markers move without refresh) ---------- */
 let liveTimer = null, map = null, markers = {}, trails = {}, trailLine = null, liveSel = null, LIVE = [];
-let liveFilter = "all", liveMeta = { simDisabled: false, onlineThresholdMs: 90_000, stream: true, at: 0 };
+/** Live map: Flutter app GPS only (not full fleet mapped/stale/offline). */
+let liveMeta = { simDisabled: false, onlineThresholdMs: 90_000, stream: true, at: 0 };
+let historyLine = null, historyPoints = [], historyLoadedFor = null, historyFetchAt = 0;
+let liveFollowCam = true;
+let historySessionId = null;
+let liveSearchQ = "";
 /** CP-56: poll often enough that setLatLng tracks Nest GPS posts; animate between points. */
 const LIVE_POLL_MS = 1000;
-const LIVE_MOVE_MS = 900;
+/** Smooth slide of auto icon between real GPS fixes. */
+/** Match ~2s Flutter GPS cadence so the auto glides continuously (Zomato-style). */
+const LIVE_MOVE_MS = 2200;
+const HISTORY_REFRESH_MS = 5_000;
+/** Append trail only after real road movement (ignore GPS jitter while parked). */
+const TRAIL_MIN_MOVE_M = 20;
+/** Do not extend the blue route unless vehicle is actually moving this fast. */
+const TRAIL_MIN_SPEED_KMH = 3;
+/** Reject / snap unrealistic GPS teleports (metres) between consecutive UI updates. */
+const LIVE_JUMP_MAX_M = 2500;
+/** Gap (ms) between history points that starts a new visual session when session ids missing. */
+const SESSION_GAP_MS = 30 * 60 * 1000;
+const STATIONARY_KMH = 1.5;
 const markerAnim = {};
+function haversineTrailM(aLat, aLng, bLat, bLng) {
+  const toRad = d => (d * Math.PI) / 180;
+  const dLat = toRad(bLat - aLat);
+  const dLng = toRad(bLng - aLng);
+  const h = Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(aLat)) * Math.cos(toRad(bLat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * 6371000 * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+/**
+ * Prefer current tracking session points; if no session id, keep the latest
+ * contiguous segment (do not join unrelated older trips across long gaps).
+ */
+function filterHistoryForSession(rawPoints, sessionId) {
+  const pts = (rawPoints || []).filter(
+    p => p && Number.isFinite(Number(p.lat)) && Number.isFinite(Number(p.lng))
+  );
+  if (!pts.length) return [];
+  if (sessionId) {
+    const matched = pts.filter(
+      p => p.trackingSessionId && String(p.trackingSessionId) === String(sessionId)
+    );
+    if (matched.length) return matched;
+  }
+  // Fall back: last contiguous segment by time gap
+  const sorted = pts
+    .slice()
+    .sort((a, b) => Date.parse(a.recordedAt || 0) - Date.parse(b.recordedAt || 0));
+  let start = 0;
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = Date.parse(sorted[i - 1].recordedAt || 0);
+    const cur = Date.parse(sorted[i].recordedAt || 0);
+    if (Number.isFinite(prev) && Number.isFinite(cur) && cur - prev > SESSION_GAP_MS) {
+      start = i;
+    }
+  }
+  return sorted.slice(start);
+}
+function isVehicleMoving(d) {
+  if (!d) return false;
+  const spd = Number(d.speed);
+  if (Number.isFinite(spd) && spd >= TRAIL_MIN_SPEED_KMH) return true;
+  return livePresence(d) === "Moving";
+}
+/** Keep only points that are meaningfully apart (drops stationary GPS jitter). */
+function thinRoutePoints(pts, minM) {
+  const out = [];
+  (pts || []).forEach(pt => {
+    if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return;
+    const last = out[out.length - 1];
+    if (!last || haversineTrailM(last[0], last[1], pt[0], pt[1]) >= minM) {
+      out.push([pt[0], pt[1]]);
+    }
+  });
+  return out;
+}
+/** Merge stored history + live session trail (movement-only). */
+function mergedRoutePoints(deviceId) {
+  const session = (trails[String(deviceId)] || []).slice();
+  const stored = historyPoints.slice();
+  const out = [];
+  const push = pt => {
+    if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return;
+    const last = out[out.length - 1];
+    if (last && haversineTrailM(last[0], last[1], pt[0], pt[1]) < TRAIL_MIN_MOVE_M) {
+      return;
+    }
+    out.push([pt[0], pt[1]]);
+  };
+  stored.forEach(push);
+  session.forEach(push);
+  return thinRoutePoints(out, TRAIL_MIN_MOVE_M);
+}
+function clearLiveRouteLine() {
+  if (historyLine && map) {
+    map.removeLayer(historyLine);
+    historyLine = null;
+  }
+  if (trailLine && map) {
+    map.removeLayer(trailLine);
+    trailLine = null;
+  }
+}
+/**
+ * Blue route line only while the selected vehicle is moving.
+ * Hidden when Stationary / 0 km/h (no parked GPS jitter line).
+ */
+function paintSelectedRoute() {
+  if (!map || liveSel == null) {
+    clearLiveRouteLine();
+    return;
+  }
+  const sel = LIVE.find(d => String(d.id) === String(liveSel));
+  // Only show the path while actually moving — hide when parked.
+  if (!sel || !isVehicleMoving(sel)) {
+    clearLiveRouteLine();
+    return;
+  }
+  const pts = mergedRoutePoints(liveSel);
+  if (pts.length < 2) {
+    clearLiveRouteLine();
+    return;
+  }
+  if (historyLine && map) {
+    map.removeLayer(historyLine);
+    historyLine = null;
+  }
+  if (trailLine) {
+    trailLine.setLatLngs(pts);
+  } else {
+    trailLine = L.polyline(pts, {
+      color: "#2563eb",
+      weight: 6,
+      opacity: 0.95,
+      lineJoin: "round",
+      lineCap: "round",
+      interactive: false
+    }).addTo(map);
+  }
+  try {
+    if (trailLine.bringToBack) trailLine.bringToBack();
+  } catch (_) { /* ignore */ }
+}
+/** Auto-rickshaw SVG marker (display-only). Rotates with GPS heading when present. */
+function autoMarkerHtml(d, sel) {
+  const p = livePresence(d);
+  const fill =
+    p === "Moving" || p === "Stationary" || p === "Online"
+      ? "#0a7a3e"
+      : p === "Stale" || p === "GPS unavailable"
+        ? "#c9a227"
+        : p === "Sim"
+          ? "#777"
+          : "#555";
+  const heading = d.headingDeg != null && Number.isFinite(Number(d.headingDeg))
+    ? Number(d.headingDeg)
+    : 0;
+  const rot = `transform:rotate(${heading}deg)`;
+  const adTitle = String(d.ad || "").trim();
+  const adPlaying =
+    d.advertisementStatus === "Playing" ||
+    (!!adTitle && adTitle.toLowerCase() !== "idle");
+  const bubble = adPlaying
+    ? `<div class="auto-ad-bubble" title="${esc(adTitle || "Ad playing")}">` +
+      `<span class="auto-ad-dot"></span>` +
+      `<span class="auto-ad-text">${esc(adTitle || "Ad playing")}</span>` +
+      `</div>`
+    : "";
+  return `<div class="auto-mk${sel ? " sel" : ""}${adPlaying ? " has-ad" : ""}" style="color:${fill}" title="${esc(liveLabel(d))}">` +
+    bubble +
+    `<svg viewBox="0 0 48 48" width="44" height="44" style="${rot}" aria-hidden="true">` +
+    `<ellipse cx="24" cy="30" rx="14" ry="8" fill="currentColor" opacity=".2"/>` +
+    `<path fill="currentColor" d="M10 28c0-2 1-4 3-5l3-8c1-2 3-3 5-3h6c2 0 4 1 5 3l3 8c2 1 3 3 3 5v2H10v-2z"/>` +
+    `<rect x="14" y="16" width="20" height="8" rx="2" fill="#fff" opacity=".9"/>` +
+    `<circle cx="16" cy="30" r="4" fill="#111"/><circle cx="32" cy="30" r="4" fill="#111"/>` +
+    `<circle cx="16" cy="30" r="1.5" fill="#fff"/><circle cx="32" cy="30" r="1.5" fill="#fff"/>` +
+    `<path fill="#111" d="M22 10h4l2 4h-8z"/>` +
+    `</svg></div>`;
+}
 const agoLive = v => {
   const s = Math.floor((Date.now() - new Date(v)) / 1000);
   if (isNaN(s) || s < 0) return "-";
@@ -855,7 +1074,12 @@ const liveLabel = d => d.autoNumber || d.vehicle || d.dev;
 /** Presence from CMS GPS online/stale; never invent “live” from sim when simDisabled. */
 function livePresence(d) {
   if (d.source === "device_gps") {
-    if (d.online) return "Online";
+    if (!hasCoords(d) && d.trackingActive) return "GPS unavailable";
+    if (d.online) {
+      const spd = Number(d.speed);
+      if (Number.isFinite(spd) && spd >= STATIONARY_KMH) return "Moving";
+      return "Stationary";
+    }
     if (d.stale) return "Stale";
     return "Offline";
   }
@@ -865,18 +1089,151 @@ function livePresence(d) {
   return d.status === "Online" ? "Online" : "Offline";
 }
 function liveBadge(d) {
+  // Prefer independent GPS tracking status (Live / Stale / Offline).
+  const gps = d.gpsTrackingStatus;
+  if (gps === "Live" || gps === "Stale" || gps === "Offline") {
+    const cls = gps === "Live" ? "ok" : gps === "Stale" ? "warn" : "bad";
+    return `<span class="b ${cls}">${esc(gps)}</span>`;
+  }
   const p = livePresence(d);
-  const cls = p === "Online" ? "ok" : (p === "Stale" || p === "Sim" || p === "Awaiting GPS") ? "warn" : "bad";
+  const cls =
+    p === "Moving" || p === "Stationary" || p === "Online"
+      ? "ok"
+      : p === "Stale" || p === "Sim" || p === "Awaiting GPS" || p === "GPS unavailable"
+        ? "warn"
+        : "bad";
   return `<span class="b ${cls}">${esc(p)}</span>`;
+}
+function liveMotionLabel(d) {
+  const p = livePresence(d);
+  if (p === "Moving" || p === "Stationary") return p;
+  if (p === "Stale") return "Stale location (not live)";
+  return p;
 }
 function mkIcon(d, sel) {
   const p = livePresence(d);
-  const kind = p === "Online" ? "Online" : p === "Stale" ? "Stale" : p === "Sim" ? "Sim" : "Offline";
-  return L.divIcon({ className: "mk " + kind + (sel ? " sel" : ""), html: "<span></span>", iconSize: [24, 24], iconAnchor: [12, 12] });
+  const kind =
+    p === "Moving" || p === "Stationary" || p === "Online"
+      ? "Online"
+      : p === "Stale" || p === "GPS unavailable"
+        ? "Stale"
+        : p === "Sim"
+          ? "Sim"
+          : "Offline";
+  const heading = d.headingDeg != null && Number.isFinite(Number(d.headingDeg))
+    ? Math.round(Number(d.headingDeg))
+    : "x";
+  const adPlaying =
+    d.advertisementStatus === "Playing" ||
+    (!!String(d.ad || "").trim() &&
+      String(d.ad).trim().toLowerCase() !== "idle");
+  return L.divIcon({
+    className: "mk auto " + kind + (sel ? " sel" : ""),
+    html: autoMarkerHtml(d, sel),
+    iconSize: adPlaying ? [160, 72] : [44, 44],
+    iconAnchor: adPlaying ? [80, 58] : [22, 34],
+    // Bust Leaflet icon cache when heading/presence/ad changes
+    _headingKey:
+      kind + heading + (sel ? 1 : 0) + String(d.ad || "") + String(d.advertisementStatus || "")
+  });
 }
+/**
+ * Fresh Live CMS GPS (tracking_active + within freshness window).
+ * Used for “live” counts and trail growth — not for hiding the fleet.
+ */
+function isCmsTracking(d) {
+  return (
+    d &&
+    d.source === "device_gps" &&
+    d.trackingActive !== false &&
+    d.online === true &&
+    !!d.autoNumber &&
+    hasCoords(d)
+  );
+}
+/** Authorised mapped vehicle with a known GPS fix (legacy helper). */
+function isFleetMapped(d) {
+  return (
+    d &&
+    d.source === "device_gps" &&
+    !!d.autoNumber &&
+    hasCoords(d)
+  );
+}
+/** Live CMS GPS vehicles (Flutter FGS / iOS / PWA-in-app browser GPS). */
+function isFlutterAppGps(d) {
+  if (!d || d.source !== "device_gps" || !d.autoNumber || !hasCoords(d)) {
+    return false;
+  }
+  const src = String(d.locationSource || "").toLowerCase();
+  if (
+    src === "android_fgs" ||
+    src === "ios_core_location" ||
+    src === "native_tracking"
+  ) {
+    return true;
+  }
+  // PWA GPS inside the Flutter WebView reports as "browser" — still show when live.
+  if (src === "browser") return isCmsTracking(d);
+  // location_source may be missing after older Supabase rows — still show active live trackers.
+  return isCmsTracking(d);
+}
+/** Live Monitoring list/map: active CMS GPS (+ optional search). */
 function filteredLive() {
-  if (liveFilter === "cms") return LIVE.filter(d => d.source === "device_gps");
-  return LIVE;
+  let list = LIVE.filter(isFlutterAppGps);
+  const q = String(liveSearchQ || "").trim().toUpperCase().replace(/[\s\-]/g, "");
+  if (q) {
+    list = list.filter(d => {
+      const plate = String(d.autoNumber || d.vehicle || "")
+        .toUpperCase()
+        .replace(/[\s\-]/g, "");
+      const dev = String(d.dev || "").toUpperCase();
+      return plate.includes(q) || dev.includes(q);
+    });
+  }
+  return list;
+}
+function fleetStatsFromLive() {
+  const apps = LIVE.filter(isFlutterAppGps);
+  const live = apps.filter(isCmsTracking);
+  const adsPlaying = apps.filter(
+    d => d.advertisementStatus === "Playing"
+  ).length;
+  return {
+    total: apps.length,
+    live: live.length,
+    adsPlaying
+  };
+}
+async function loadHistoryForSelection(force) {
+  const sel = LIVE.find(d => String(d.id) === String(liveSel));
+  if (!sel || !sel.autoNumber || !map) {
+    historyPoints = [];
+    historyLoadedFor = null;
+    paintSelectedRoute();
+    return;
+  }
+  const key = String(sel.autoNumber);
+  const now = Date.now();
+  if (
+    !force &&
+    historyLoadedFor === key &&
+    now - historyFetchAt < HISTORY_REFRESH_MS
+  ) {
+    paintSelectedRoute();
+    return;
+  }
+  try {
+    const r = await API("GET", `/api/live/history?auto=${encodeURIComponent(sel.autoNumber)}&limit=400`);
+    historySessionId = sel.trackingSessionId || null;
+    const filtered = filterHistoryForSession(r.points || [], historySessionId);
+    historyPoints = filtered.map(p => [Number(p.lat), Number(p.lng)]);
+    historyLoadedFor = key;
+    historyFetchAt = now;
+  } catch (_) {
+    /* keep prior historyPoints */
+  }
+  paintSelectedRoute();
 }
 function onLiveVisibility() {
   if (document.visibilityState === "visible" && cur === "live") pollLive(false);
@@ -889,21 +1246,34 @@ function stopLive() {
     delete markerAnim[id];
   });
   if (map) { map.remove(); map = null; }
-  markers = {}; trails = {}; trailLine = null;
+  markers = {}; trails = {}; trailLine = null; historyLine = null; historyPoints = [];
+  historyLoadedFor = null; historyFetchAt = 0;
 }
 function selectDev(id) {
   liveSel = id == null ? null : String(id);
   trailLine && map && map.removeLayer(trailLine); trailLine = null;
+  historyLoadedFor = null;
+  historyFetchAt = 0;
   const d = LIVE.find(x => String(x.id) === liveSel);
   if (d && map && hasCoords(d)) map.panTo([Number(d.lat), Number(d.lng)], { animate: true, duration: 0.4 });
   drawLive();
+  void loadHistoryForSelection(true);
 }
-/** Smoothly slide marker to new GPS fix (CP-56). */
+/** Smoothly slide marker to new GPS fix (CP-56). Snap on unrealistic teleports. */
 function animateMarkerTo(id, marker, lat, lng) {
   const key = String(id);
   const cur = marker.getLatLng();
   const fromLat = cur.lat, fromLng = cur.lng;
   if (Math.abs(fromLat - lat) < 1e-7 && Math.abs(fromLng - lng) < 1e-7) {
+    marker.setLatLng([lat, lng]);
+    return;
+  }
+  const jumpM = haversineTrailM(fromLat, fromLng, lat, lng);
+  if (jumpM > LIVE_JUMP_MAX_M) {
+    // Do not animate a multi-km jump — likely GPS glitch / out-of-order fix.
+    const prevBad = markerAnim[key];
+    if (prevBad && prevBad.raf) cancelAnimationFrame(prevBad.raf);
+    delete markerAnim[key];
     marker.setLatLng([lat, lng]);
     return;
   }
@@ -944,9 +1314,13 @@ function drawLive() {
       const id = String(d.id);
       const lat = Number(d.lat), lng = Number(d.lng);
       const presence = livePresence(d);
-      const key = presence + (id === liveSel) + (d.source || "");
+      const headingKey = d.headingDeg != null ? Math.round(Number(d.headingDeg)) : "x";
+      const adKey = String(d.ad || "") + "|" + String(d.advertisementStatus || "");
+      const key = presence + (id === liveSel) + (d.source || "") + headingKey + adKey;
       let m = markers[id];
-      const tip = (d.autoNumber ? d.autoNumber + " · " : "") + d.dev;
+      const tip = (d.autoNumber ? d.autoNumber + " · " : "") + d.dev +
+        (d.speed != null ? ` · ${d.speed} km/h` : "") +
+        (d.ad ? ` · Now playing: ${d.ad}` : "");
       if (!m) {
         m = L.marker([lat, lng], { icon: mkIcon(d, id === liveSel) }).addTo(map).bindTooltip(tip);
         m.on("click", () => selectDev(id));
@@ -958,59 +1332,91 @@ function drawLive() {
         if (m._pos !== posKey) {
           animateMarkerTo(id, m, lat, lng);
           m._pos = posKey;
-          // Keep selected auto in view as the phone moves
-          if (id === liveSel) {
-            try { map.panTo([lat, lng], { animate: true, duration: 0.85, easeLinearity: 0.25 }); } catch (_) { /* ignore */ }
-          }
+        }
+        // Always follow selected vehicle so the map streams without a page reload
+        if (liveFollowCam && id === liveSel) {
+          try {
+            map.panTo([lat, lng], { animate: true, duration: 0.75, easeLinearity: 0.25 });
+          } catch (_) { /* ignore */ }
         }
         m.setTooltipContent(tip);
         if (m._k !== key) { m.setIcon(mkIcon(d, id === liveSel)); m._k = key; }
       }
     });
-    const trailKey = liveSel != null ? String(liveSel) : null;
-    if (trailKey && trails[trailKey] && trails[trailKey].length) {
-      if (!trailLine) trailLine = L.polyline([], { color: "#0a0a0a", weight: 3, dashArray: "4 6" }).addTo(map);
-      trailLine.setLatLngs(trails[trailKey]);
-    } else if (trailLine) {
-      map.removeLayer(trailLine); trailLine = null;
-    }
+    // Grow selected vehicle route from stored history + live session trail
+    if (liveSel != null) paintSelectedRoute();
   }
 
-  const streamHint = liveMeta.simDisabled ? "Real GPS only" : "Live";
-  $("#lc").innerHTML = `<span class="pulse"></span>${esc(streamHint)} · ${cmsOnline}/${cmsTotal} CMS online · ${new Date(liveMeta.at || Date.now()).toLocaleTimeString("en-IN")}`;
+  const stats = fleetStatsFromLive();
+  const streamHint =
+    stats.live > 0
+      ? "Flutter apps live"
+      : stats.total > 0
+        ? "Flutter apps · waiting for fresh GPS"
+        : "No Flutter app tracking yet";
+  $("#lc").innerHTML =
+    `<span class="pulse"></span>${esc(streamHint)} · ` +
+    `auto-refresh 1s (no reload) · ` +
+    `${stats.total} app${stats.total === 1 ? "" : "s"} · ${stats.live} live · ` +
+    `${stats.adsPlaying} ads · ` +
+    `${new Date(liveMeta.at || Date.now()).toLocaleTimeString("en-IN")}`;
+  void cmsOnline;
+  void cmsTotal;
 
   const sel = LIVE.find(d => String(d.id) === String(liveSel));
   if (sel) {
-    const acc = sel.accuracyM != null && Number.isFinite(Number(sel.accuracyM))
-      ? Number(sel.accuracyM).toFixed(1) + " m"
-      : "—";
+    const accNum = sel.accuracyM != null && Number.isFinite(Number(sel.accuracyM))
+      ? Number(sel.accuracyM)
+      : null;
+    const acc = accNum == null
+      ? "—"
+      : accNum.toFixed(1) + " m" + (accNum > 100 ? " (poor)" : accNum > 50 ? " (fair)" : "");
+    const presence = livePresence(sel);
+    const liveOk = presence === "Moving" || presence === "Stationary" || presence === "Online";
     const coords = hasCoords(sel)
-      ? Number(sel.lat).toFixed(5) + ", " + Number(sel.lng).toFixed(5)
+      ? Number(sel.lat).toFixed(5) + ", " + Number(sel.lng).toFixed(5) +
+        (liveOk ? "" : " (last known — not current)")
       : "—";
+    const dir =
+      sel.headingDeg != null && Number.isFinite(Number(sel.headingDeg))
+        ? Math.round(Number(sel.headingDeg)) + "°"
+        : "—";
+    const gpsStatus =
+      sel.gpsTrackingStatus ||
+      (liveOk ? "Live" : presence === "Stale" ? "Stale" : "Offline");
     const rows = [
       ["Auto number", sel.autoNumber || "—"],
-      ["Device", sel.dev],
+      ["Device ID", sel.dev],
       ["Vehicle", sel.vehicle],
-      ["Presence", livePresence(sel)],
+      ["GPS tracking", gpsStatus],
+      ["CMS session", sel.cmsSessionStatus || "Unknown"],
+      ["Advertisement", sel.advertisementStatus || "Unknown"],
+      ["Motion", liveMotionLabel(sel)],
       ["Coordinates", coords],
       ["Accuracy", acc],
       ["Speed", (sel.speed != null ? sel.speed : 0) + " km/h"],
+      ["Direction", dir],
       ["Last updated", sel.lastUpdated ? agoLive(sel.lastUpdated) : "—"],
-      ["Source", sel.source || "—"],
+      ["Freshness", liveOk ? "Live" : (presence === "Stale" ? "Stale — not current" : "Offline / no live fix")],
+      ["Tracking session", sel.trackingSessionId || "—"],
+      ["Route points", String(mergedRoutePoints(sel.id).length) +
+        ` (stored ${historyPoints.length}, session ${(trails[String(sel.id)] || []).length})`],
       ["Near", sel.near || "—"],
       ["Now playing", sel.ad || "Idle"],
       ["Ad media", sel.adMediaUrl || "—"]
     ];
     $("#ld").innerHTML = rows.map(([a, b]) => `<div class="kv"><span>${a}</span><b>${esc(b)}</b></div>`).join("");
   } else {
-    $("#ld").innerHTML = `<p class="muted">Select a device on the map or list. CMS GPS markers move automatically (poll ${LIVE_POLL_MS / 1000}s).</p>`;
+    $("#ld").innerHTML = "";
   }
 
   const sc = $("#ll").scrollTop;
   if (!list.length) {
-    $("#ll").innerHTML = `<div class="empty live-empty">${liveFilter === "cms"
-      ? "No CMS GPS fixes yet — awaiting device_gps from Display PWA."
-      : "No devices to show."}</div>`;
+    $("#ll").innerHTML = `<div class="empty live-empty">${
+      liveSearchQ
+        ? "No Flutter app vehicles match this search"
+        : "No vehicles with the Flutter app tracking yet"
+    }</div>`;
   } else {
     $("#ll").innerHTML = list.map(d => {
       const sub = [
@@ -1023,16 +1429,16 @@ function drawLive() {
   }
   $("#ll").scrollTop = sc;
 
-  const fAll = $("#lf-all"), fCms = $("#lf-cms");
-  if (fAll && fCms) {
-    fAll.classList.toggle("on", liveFilter === "all");
-    fCms.classList.toggle("on", liveFilter === "cms");
-  }
 }
+let livePollInFlight = false;
+let livePollError = null;
 async function pollLive(first) {
+  if (livePollInFlight && !first) return;
+  livePollInFlight = true;
   try {
     const r = await API("GET", "/api/live");
     if (cur !== "live") return;
+    livePollError = null;
     liveMeta = {
       simDisabled: !!r.simDisabled,
       onlineThresholdMs: Number(r.onlineThresholdMs) || 90_000,
@@ -1043,43 +1449,124 @@ async function pollLive(first) {
     LIVE.forEach(d => {
       if (!hasCoords(d)) return;
       if (d.source === "sim" && liveMeta.simDisabled) return;
+      // Only grow routes from real CMS GPS — never sim
+      if (d.source !== "device_gps" || !isCmsTracking(d)) return;
+      // Blue route grows only while the vehicle is moving (Zomato path, not parked jitter).
+      if (!isVehicleMoving(d)) return;
       const lat = Number(d.lat), lng = Number(d.lng);
       const tid = String(d.id);
       const t = trails[tid] = trails[tid] || [];
       const last = t[t.length - 1];
-      if (!last || last[0] !== lat || last[1] !== lng) {
+      if (!last) {
         t.push([lat, lng]);
-        if (t.length > 60) t.shift();
+      } else if (haversineTrailM(last[0], last[1], lat, lng) >= TRAIL_MIN_MOVE_M) {
+        t.push([lat, lng]);
+        if (t.length > 400) t.shift();
       }
     });
-    drawLive();
-    if (first && map) {
-      const pts = filteredLive().filter(hasCoords).map(d => [Number(d.lat), Number(d.lng)]);
-      if (pts.length) map.fitBounds(pts, { padding: [40, 40] });
+    // Keep selection among Flutter-app vehicles only.
+    const apps = LIVE.filter(isFlutterAppGps);
+    const tracking = apps.filter(isCmsTracking);
+    if (liveSel != null && !apps.some(d => String(d.id) === String(liveSel))) {
+      liveSel = tracking[0]
+        ? String(tracking[0].id)
+        : apps[0]
+          ? String(apps[0].id)
+          : null;
+      historyLoadedFor = null;
+      historyFetchAt = 0;
+    } else if (liveSel == null && tracking.length === 1) {
+      liveSel = String(tracking[0].id);
+      historyLoadedFor = null;
+      historyFetchAt = 0;
     }
-  } catch (e) { /* retry on next tick */ }
+    drawLive();
+    if (liveSel != null) void loadHistoryForSelection(false);
+    if (map && first) {
+      const pts = filteredLive().filter(hasCoords).map(d => [Number(d.lat), Number(d.lng)]);
+      if (pts.length === 1) {
+        try { map.setView(pts[0], Math.max(map.getZoom(), 15), { animate: false }); } catch (_) { /* ignore */ }
+      } else if (pts.length) {
+        try { map.fitBounds(pts, { padding: [40, 40] }); } catch (_) { /* ignore */ }
+      }
+    }
+  } catch (e) {
+    livePollError = e && e.message ? e.message : "Live poll failed";
+    if (cur === "live" && $("#lc")) {
+      $("#lc").innerHTML =
+        `<span class="pulse"></span>Live update error · ${esc(livePollError)} · retrying…`;
+    }
+  } finally {
+    livePollInFlight = false;
+  }
 }
 
 /* ---------- Views ---------- */
 const V = {
   dashboard() { return PORTAL === "client" ? V.clientHome() : V.adminHome(); },
-  adminHome() {
-    const c = D.campaigns, by = s => c.filter(x => x.status === s).length, canEdit = canAdd("campaigns");
-    const parts = [["Running", by("Approved"), COL[0]], ["Pending", by("Pending"), COL[1]], ["Rejected", by("Rejected"), COL[2]]];
+  async adminHome() {
+    $("#view").innerHTML = `<div class="card"><p class="muted">Loading platform overview…</p></div>`;
+    let deliveryCampaigns = [];
+    try {
+      const result = await API("GET", "/api/campaign-delivery");
+      deliveryCampaigns = result.campaigns || [];
+    } catch (_) {
+      deliveryCampaigns = [];
+    }
+    if (cur !== "dashboard") return;
+    const by = s => deliveryCampaigns.filter(x => x.status === s).length;
+    const canReview = ME.role !== "Viewer" && !VIEW;
+    const parts = [
+      ["Active / Scheduled", by("Active") + by("Scheduled"), COL[0]],
+      ["Pending Approval", by("Pending Approval"), COL[1]],
+      ["Rejected", by("Rejected"), COL[2]]
+    ];
     const rev = D.billing.filter(b => b.status === "Paid" && b.type !== "Payouts").reduce((a, b) => a + b.amount, 0);
     const months = [], now = new Date();
     for (let i = 6; i >= 0; i--) { const d = new Date(now.getFullYear(), now.getMonth() - i, 1); months.push({ k: d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0"), l: d.toLocaleString("en-IN", { month: "short" }), v: 0 }); }
     D.billing.filter(b => b.status === "Paid" && b.type !== "Payouts").forEach(b => { const m = months.find(x => b.date.startsWith(x.k)); if (m) m.v += b.amount; });
-    const pend = c.filter(x => x.status === "Pending");
-    $("#view").innerHTML = `<div class="hero"><div><h3>Welcome back, ${esc(ME.name.split(" ")[0])}</h3><p>${new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" })} · Here is your platform overview.</p></div><div class="row">${canEdit ? `<button class="btn light" id="hbtn">${ic("plus")}New campaign</button>` : ""}<button class="btn light" id="hcl">${ic("eye")}View client logins</button></div></div>
-    <div class="grid g4">${stat("Revenue (paid)", inr(rev))}${stat("Total campaigns", c.length)}${stat("Active devices", D.devices.filter(x => x.status === "Online").length + " / " + D.devices.length)}${stat("Active partners", D.partners.filter(x => x.status === "Active").length)}</div>
+    const pend = deliveryCampaigns.filter(x => x.status === "Pending Approval");
+    const totalLive = deliveryCampaigns.length || 1;
+    $("#view").innerHTML = `<div class="hero"><div><h3>Welcome back, ${esc(ME.name.split(" ")[0])}</h3><p>${new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long", year: "numeric" })} · Advertiser campaigns are managed in Campaign Delivery.</p></div><div class="row"><button class="btn light" id="hdel">${ic("radio")}Campaign Delivery</button><button class="btn light" id="hcl">${ic("eye")}View client logins</button></div></div>
+    <div class="grid g4">${stat("Revenue (paid)", inr(rev))}${stat("Advertiser campaigns", deliveryCampaigns.length)}${stat("Active devices", D.devices.filter(x => x.status === "Online").length + " / " + D.devices.length)}${stat("Active partners", D.partners.filter(x => x.status === "Active").length)}</div>
     <div class="grid g2" style="margin-top:18px"><div class="card"><h3>Revenue by month (₹ thousands)</h3>${line(months.map(m => Math.round(m.v / 1000)), months.map(m => m.l))}</div>
-    <div class="card"><h3>Campaign status</h3><div style="display:flex;align-items:center;gap:20px;flex-wrap:wrap">${donut(parts, c.length ? Math.round(parts[0][1] / c.length * 100) + "%" : "0%")}${legend(parts)}</div></div></div>
-    <div class="grid g2" style="margin-top:18px"><div class="card"><h3>Pending approvals</h3>${pend.length ? pend.slice(0, 5).map(x => `<div class="pend"><div><b>${esc(x.name)}</b><small>${esc(x.adv)} · ${fdate(x.start)}</small></div>${canEdit ? `<div class="row"><button class="btn ghost" data-q="${x.id}" data-s="Rejected">Reject</button><button class="btn" data-q="${x.id}" data-s="Approved">Approve</button></div>` : badge(x.status)}</div>`).join("") : `<p class="muted">No campaigns waiting for approval.</p>`}</div>
+    <div class="card"><h3>Campaign status</h3><div style="display:flex;align-items:center;gap:20px;flex-wrap:wrap">${donut(parts, Math.round(parts[0][1] / totalLive * 100) + "%")}${legend(parts)}</div></div></div>
+    <div class="grid g2" style="margin-top:18px"><div class="card"><h3>Pending advertiser approvals</h3><p class="muted" style="margin-bottom:10px">These are real advertiser submissions from <code>campaigns</code>. Approve routes through Campaign Delivery → CMS.</p>${pend.length ? pend.slice(0, 5).map(x => `<div class="pend"><div><b>${esc(x.name)}</b><small>${esc(x.advertiser || "-")} · ${esc(x.startDate || "")}</small></div>${canReview ? `<div class="row"><button class="btn ghost" data-reject="${esc(x.id)}">Reject</button><button class="btn" data-approve="${esc(x.id)}">Approve & assign</button></div>` : badge(x.status)}</div>`).join("") : `<p class="muted">No advertiser campaigns waiting for approval.</p>`}</div>
     <div class="card"><h3>Recent activity</h3>${D.audit.slice(0, 6).map(a => `<div class="tg"><span>${esc(a.action)}<small style="display:block;color:var(--mute)">${esc(a.user)}</small></span><span style="color:var(--mute);font-size:12.5px">${fdt(a.at)}</span></div>`).join("")}</div></div>`;
-    if ($("#hbtn")) $("#hbtn").onclick = () => { go("campaigns"); formModal("campaigns"); };
+    if ($("#hdel")) $("#hdel").onclick = () => go("delivery");
     $("#hcl").onclick = () => go("clientlogins");
-    $("#view").onclick = e => { const b = e.target.closest("button[data-q]"); if (b) setStatus("campaigns", D.campaigns.find(x => x.id === Number(b.dataset.q)), b.dataset.s); };
+    $("#view").onclick = async e => {
+      const approve = e.target.closest("button[data-approve]");
+      const reject = e.target.closest("button[data-reject]");
+      if (!approve && !reject) return;
+      try {
+        if (approve) {
+          const campaign = deliveryCampaigns.find(item => String(item.id) === approve.dataset.approve);
+          openCampaignApproval(campaign, () => V.adminHome());
+          return;
+        } else {
+          openModal(`<h3>Reject campaign?</h3><p>The advertiser will see this reason.</p>
+            <label for="crej">Rejection reason</label><textarea id="crej" rows="3" maxlength="500" required></textarea>
+            <p class="merr" id="merr"></p>
+            <div class="row"><button class="btn ghost" id="cx">Cancel</button><button class="btn danger" id="ok">Reject</button></div>`);
+          $("#cx").onclick = closeModal;
+          $("#ok").onclick = async () => {
+            const reason = ($("#crej").value || "").trim();
+            if (!reason) { $("#merr").textContent = "Enter a rejection reason."; return; }
+            try {
+              await API("POST", `/api/campaign-delivery/${encodeURIComponent(reject.dataset.reject)}/reject`, { reason });
+              closeModal();
+              toast("Campaign rejected.");
+              V.adminHome();
+            } catch (err) { $("#merr").textContent = err.message; }
+          };
+          return;
+        }
+        V.adminHome();
+      } catch (error) {
+        toast(error.message);
+      }
+    };
   },
   clientHome() {
     const c = D.campaigns, by = s => c.filter(x => x.status === s).length, paid = D.billing.filter(b => b.status === "Paid").reduce((a, b) => a + b.amount, 0);
@@ -1105,19 +1592,52 @@ const V = {
     $("#view").onclick = e => { const b = e.target.closest("button[data-va]"); if (b) openClientView(Number(b.dataset.va), "clientlogins"); };
   },
   async live() {
-    liveFilter = "all";
-    $("#view").innerHTML = `<div class="live"><div class="card lp"><div class="ch"><h3>Fleet</h3><span id="lc"></span></div><div class="lf" role="group" aria-label="Live filter"><button type="button" class="btn ghost on" id="lf-all">All devices</button><button type="button" class="btn ghost" id="lf-cms">CMS GPS only</button></div><div class="ld" id="ld"></div><div class="ll" id="ll"></div></div><div class="card mp"><div id="map"></div></div></div>`;
+    liveSearchQ = "";
+    liveSel = null;
+    // Clear any leftover markers from a previous visit
+    Object.keys(markers).forEach(id => {
+      if (markerAnim[id] && markerAnim[id].raf) cancelAnimationFrame(markerAnim[id].raf);
+      delete markerAnim[id];
+    });
+    markers = {};
+    trails = {};
+    trailLine = null;
+    historyLine = null;
+    historyPoints = [];
+    $("#view").innerHTML = `<div class="live"><div class="card lp"><div class="ch"><h3>Flutter app live tracking</h3><span id="lc"></span></div>
+      <div class="live-tools" style="display:flex;flex-wrap:wrap;gap:8px;padding:8px 12px 0">
+        <input id="live-q" type="search" placeholder="Search auto / device" style="flex:1;min-width:140px;padding:8px 10px;border-radius:8px;border:1px solid var(--line);background:var(--panel);color:var(--ink)" />
+      </div>
+      <p class="muted" style="padding:4px 12px 0;margin:0;font-size:12px">CMS live GPS (Flutter app / phone). Map updates every 1 second — keep this tab open. Click a vehicle to follow it.</p>
+      <div class="ld" id="ld"></div><div class="ll" id="ll"></div></div><div class="card mp"><div id="map"></div></div></div>`;
     if (window.L) {
       map = L.map("map").setView([12.9352, 77.6245], 12);
       L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap contributors" }).addTo(map);
       setTimeout(() => map && map.invalidateSize(), 100);
     } else $("#map").innerHTML = `<div class="empty">The map library could not load. Check your internet connection. Live positions still update in the list.</div>`;
     $("#ll").onclick = e => { const b = e.target.closest(".li"); if (b) selectDev(b.dataset.id); };
-    $("#lf-all").onclick = () => { liveFilter = "all"; drawLive(); };
-    $("#lf-cms").onclick = () => { liveFilter = "cms"; drawLive(); };
+    const qEl = $("#live-q");
+    if (qEl) {
+      qEl.oninput = () => {
+        liveSearchQ = qEl.value || "";
+        drawLive();
+        const hits = filteredLive();
+        if (hits.length === 1 && map && hasCoords(hits[0])) {
+          selectDev(hits[0].id);
+        }
+      };
+    }
+    liveFollowCam = true;
+    document.removeEventListener("visibilitychange", onLiveVisibility);
     document.addEventListener("visibilitychange", onLiveVisibility);
     await pollLive(true);
-    if (cur === "live") liveTimer = setInterval(() => pollLive(false), LIVE_POLL_MS);
+    clearInterval(liveTimer);
+    liveTimer = null;
+    if (cur === "live") {
+      liveTimer = setInterval(() => {
+        if (cur === "live") pollLive(false);
+      }, LIVE_POLL_MS);
+    }
   },
   /* Device Management (player heartbeat — separate from Live phone GPS) */
   async devices(opts) {
@@ -1232,15 +1752,151 @@ const V = {
       if ($("#dm-retry")) $("#dm-retry").onclick = () => V.devices({ force: true });
     }
   },
-  analytics() {
-    const r = V.range || 30, f = r / 30, ap = D.campaigns.filter(c => c.status === "Approved"), imp = ap.length * 1.7 * f;
-    const paid = D.billing.filter(b => b.status === "Paid" && b.type !== "Payouts").reduce((a, b) => a + b.amount, 0);
-    const parts = ap.slice(0, 3).map((c, i) => [esc(c.name), [45, 30, 25][i], COL[i]]), v = [40, 55, 38, 62, 70, 48, 80, 66, 90, 58, 75, 84];
-    $("#view").innerHTML = `<div class="bar"><select id="rg" style="max-width:180px;margin:0" aria-label="Date range">${[7, 30, 90].map(x => `<option value="${x}" ${x === r ? "selected" : ""}>Last ${x} days</option>`).join("")}</select></div>
-    <div class="grid g4">${stat("Impressions", imp.toFixed(1) + "M")}${stat("Clicks", Math.round(imp * 53) + "K")}${stat("CTR", "5.3%")}${stat("Revenue", inr(Math.round(paid * f / 3)))}</div>
-    <div class="grid g2" style="margin-top:18px"><div class="card"><h3>Performance overview</h3><svg viewBox="0 0 420 160" width="100%" role="img" aria-label="Impressions">${v.map((x, i) => `<rect x="${14 + i * 34}" y="${150 - x / 90 * 130}" width="22" height="${x / 90 * 130}" rx="3" fill="var(--c1)" opacity="${i % 2 ? .45 : 1}"/>`).join("")}</svg></div>
-    <div class="card"><h3>Top campaigns</h3>${parts.length ? `<div style="display:flex;align-items:center;gap:20px;flex-wrap:wrap">${donut(parts)}${legend(parts)}</div>` : `<p class="muted">No approved campaigns yet.</p>`}</div></div>`;
-    $("#rg").onchange = e => { V.range = Number(e.target.value); V.analytics(); };
+  async analytics() {
+    $("#view").innerHTML = `<div class="card"><p class="muted">Loading verified device playback…</p></div>`;
+    try {
+      const result = await API("GET", "/api/playback-analytics");
+      const t = result.verifiedPlayback || {};
+      const campaigns = result.campaigns || [];
+      const top = campaigns
+        .slice()
+        .sort((a, b) => (b.completed || 0) - (a.completed || 0))
+        .slice(0, 5);
+      const max = Math.max(1, ...top.map(c => c.completed || 0));
+      $("#view").innerHTML = `
+      <p class="muted">${esc(result.note || "Verified device playback only. Not audience impressions.")}</p>
+      <div class="grid g4" style="margin-top:12px">
+        ${stat("Playback starts", t.starts || 0)}
+        ${stat("Completed ads", t.completed || 0)}
+        ${stat("Interrupted", t.interrupted || 0)}
+        ${stat("Failed", t.failed || 0)}
+      </div>
+      <div class="grid g2" style="margin-top:18px">
+        <div class="card"><h3>Running hours (verified)</h3>
+          <p style="font-size:1.6rem;font-weight:700;margin:8px 0">${esc(String(t.runningHours || 0))}</p>
+          <p class="muted">Active devices now: ${esc(String(t.activeDevices || 0))}</p>
+          <button type="button" class="btn ghost" id="pb-sync">Sync from CMS</button>
+        </div>
+        <div class="card"><h3>Top campaigns by completed plays</h3>
+          ${top.length
+            ? `<div style="display:flex;flex-direction:column;gap:10px">${top.map(c => `
+                <div>
+                  <div class="tg"><span><b>${esc(c.id)}</b></span><span>${esc(String(c.completed || 0))} completed</span></div>
+                  <div style="height:8px;background:var(--soft);border-radius:4px;overflow:hidden">
+                    <div style="height:100%;width:${Math.round(((c.completed || 0) / max) * 100)}%;background:var(--c1)"></div>
+                  </div>
+                  <small class="muted">${esc(String(c.starts || 0))} starts · ${esc(String(c.devices || 0))} devices</small>
+                </div>`).join("")}</div>`
+            : `<p class="muted">No verified playback yet. Approve a campaign, play it on a device, then sync.</p>`}
+        </div>
+      </div>`;
+      if ($("#pb-sync")) {
+        $("#pb-sync").onclick = async () => {
+          try {
+            await API("POST", "/api/playback-analytics/sync", {});
+            toast("Playback synced from CMS.");
+            V.analytics();
+          } catch (e) {
+            toast(e.message);
+          }
+        };
+      }
+    } catch (error) {
+      $("#view").innerHTML = `<div class="card"><h3>Playback analytics unavailable</h3><p class="muted">${esc(error.message)}</p>
+        <p class="muted">Apply <code>admin/sql/202611250001_campaign_playback_facts.sql</code> if the facts table is missing.</p>
+        <button class="btn" id="pb-retry">Retry</button></div>`;
+      if ($("#pb-retry")) $("#pb-retry").onclick = () => V.analytics();
+    }
+  },
+  async verification() {
+    const tab = V.verifyTab || "under_review";
+    $("#view").innerHTML = `<div class="card"><p class="muted">Loading advertiser verification requests…</p></div>`;
+    try {
+      const result = await API("GET", "/api/advertiser-verification");
+      const all = result.advertisers || [];
+      const totals = result.totals || {};
+      const canReview = ME.role !== "Viewer" && !VIEW;
+      const rows = all.filter(a => a.verification?.status === tab);
+      const tabs = [
+        ["under_review", "Pending", totals.pending || 0],
+        ["verified", "Verified", totals.verified || 0],
+        ["rejected", "Rejected", totals.rejected || 0]
+      ];
+      const kyc = v => [
+        ["Legal name", v.legalName || "—"],
+        ["PAN", v.pan || "—"],
+        ["GSTIN", v.gstin || "—"],
+        ["Document", v.documentName || "—"],
+        ["Submitted", v.submittedAt || "—"],
+        ["Decided", v.decidedAt || "—"],
+        ["Note", v.note || "—"]
+      ].map(([l, val]) => `<div class="tg"><span>${esc(l)}</span><span>${esc(val)}</span></div>`).join("");
+      $("#view").innerHTML = `
+      <div class="grid g4">${stat("Pending", totals.pending || 0)}${stat("Verified", totals.verified || 0)}${stat("Rejected", totals.rejected || 0)}${stat("In queue", (totals.pending || 0) + (totals.verified || 0) + (totals.rejected || 0))}</div>
+      <div class="card tcard" style="margin-top:18px">
+        <div class="ch"><h3>Advertiser KYC verification</h3>
+          <div class="row">${tabs.map(([key, label, n]) => `<button class="btn ${tab === key ? "" : "ghost"}" data-vtab="${key}">${esc(label)} (${n})</button>`).join("")}</div>
+        </div>
+        <p class="muted">Review KYC submitted from the advertiser dashboard. Decisions are saved to the advertiser’s verification record.</p>
+        <div class="tw"><table><thead><tr><th>Advertiser</th><th>Company</th><th>Email</th><th>Status</th><th>KYC details</th><th>Actions</th></tr></thead><tbody>
+        ${rows.map(a => {
+          const v = a.verification || {};
+          return `<tr>
+            <td><div class="nm"><span class="ini">${esc(initials(a.name))}</span><b>${esc(a.name)}</b></div></td>
+            <td>${esc(a.company || "—")}</td>
+            <td>${esc(a.email || "—")}</td>
+            <td>${badge(VERIFY_LABEL[v.status] || v.status)}</td>
+            <td><details><summary>View KYC</summary><div style="min-width:240px;padding:8px 0">${kyc(v)}</div></details></td>
+            <td>${canReview && v.status === "under_review"
+              ? `<div class="row"><button class="btn" data-vapprove="${esc(a.id)}">Approve</button><button class="btn ghost" data-vreject="${esc(a.id)}">Reject</button></div>`
+              : "—"}</td>
+          </tr>`;
+        }).join("")}
+        </tbody></table></div>
+        ${rows.length ? "" : `<div class="empty">No ${esc(VERIFY_LABEL[tab] || tab).toLowerCase()} verification requests.</div>`}
+      </div>`;
+      $("#view").onclick = async event => {
+        const tabBtn = event.target.closest("button[data-vtab]");
+        if (tabBtn) {
+          V.verifyTab = tabBtn.dataset.vtab;
+          return V.verification();
+        }
+        const approve = event.target.closest("button[data-vapprove]");
+        const reject = event.target.closest("button[data-vreject]");
+        if (!approve && !reject) return;
+        try {
+          if (approve) {
+            await API("POST", `/api/advertiser-verification/${encodeURIComponent(approve.dataset.vapprove)}/approve`, {});
+            toast("Advertiser verified.");
+          } else {
+            openModal(`<h3>Reject verification?</h3><p>The advertiser will see this note and can resubmit KYC.</p>
+              <label for="vrej">Rejection note</label><textarea id="vrej" rows="3" maxlength="500" required placeholder="Why was this rejected?"></textarea>
+              <p class="merr" id="merr"></p>
+              <div class="row"><button class="btn ghost" id="cx">Cancel</button><button class="btn danger" id="ok">Reject</button></div>`);
+            $("#cx").onclick = closeModal;
+            $("#ok").onclick = async () => {
+              const note = ($("#vrej").value || "").trim();
+              if (!note) { $("#merr").textContent = "Enter a rejection note."; return; }
+              try {
+                await API("POST", `/api/advertiser-verification/${encodeURIComponent(reject.dataset.vreject)}/reject`, { reason: note });
+                closeModal();
+                toast("Verification rejected.");
+                await V.verification();
+              } catch (err) {
+                $("#merr").textContent = err.message;
+              }
+            };
+            return;
+          }
+          await V.verification();
+        } catch (error) {
+          toast(error.message);
+        }
+      };
+    } catch (error) {
+      $("#view").innerHTML = `<div class="card"><h3>Advertiser verification unavailable</h3><p class="muted">${esc(error.message)}</p><button class="btn" id="verify-reload">Retry</button></div>`;
+      $("#verify-reload").onclick = () => V.verification();
+    }
   },
   async delivery() {
     $("#view").innerHTML = `<div class="card"><p class="muted">Loading advertiser campaigns and device assignments…</p></div>`;
@@ -1249,11 +1905,21 @@ const V = {
       const campaigns = result.campaigns || [];
       const canReview = ME.role !== "Viewer" && !VIEW;
       const stats = result.totals || {};
-      $("#view").innerHTML = `      <div class="grid g4">${stat("Selected vehicles", stats.selectedVehicles || 0)}${stat("Successfully assigned to CMS queue", stats.assignedDevices || 0)}${stat("Pending assignments", stats.pendingAssignments || 0)}${stat("Failed assignments", stats.failedAssignments || 0)}</div>
+      $("#view").innerHTML = `
+      <p class="muted">${esc(result.note || "Authoritative advertiser campaigns → approve here → device allocation → CMS queue.")}</p>
+      <div class="grid g4">${stat("Selected vehicles", stats.selectedVehicles || 0)}${stat("Successfully assigned to CMS queue", stats.assignedDevices || 0)}${stat("Pending assignments", stats.pendingAssignments || 0)}${stat("Pending approval", stats.pendingApproval || 0)}</div>
       <div class="card tcard" style="margin-top:18px"><div class="ch"><h3>Advertiser campaign approvals and delivery</h3><span>${campaigns.length} campaign${campaigns.length === 1 ? "" : "s"}</span></div>
-      <div class="tw"><table><thead><tr><th>Campaign</th><th>Advertiser</th><th>Approval</th><th>Vehicles</th><th>Devices assigned</th><th>Pending</th><th>Failed</th><th>Schedule</th><th>Actions</th></tr></thead><tbody>
-      ${campaigns.map(c => `<tr><td><b>${esc(c.name)}</b><details style="margin-top:6px"><summary>Vehicle / screen assignments (${(c.assignments || []).length})</summary><div style="min-width:380px;padding:8px 0">${(c.assignments || []).map(a => `<div class="tg"><span><b>${esc(a.vehicleNo || "Vehicle")}</b><small style="display:block">${esc(a.deviceId || "Device")} · screen ${esc(a.screenId || "-")}</small>${a.lastError ? `<small style="display:block;color:#b42318">${esc(a.lastError)}</small>` : ""}</span><span>${badge(a.status)}${canReview && a.status === "failed" && a.retryable ? ` <button class="btn ghost" data-retry="${esc(a.id)}">Retry</button>` : ""}</span></div>`).join("") || `<span class="muted">No device assignments yet.</span>`}</div></details></td>
-      <td>${esc(c.advertiser || "-")}</td><td>${badge(c.status)}</td><td>${c.selectedVehicles || 0} / ${c.autosBooked || 0}</td><td>${c.assignedDevices || 0}</td><td>${c.pendingAssignments || 0}</td><td>${c.failedAssignments || 0}</td>
+      <div class="tw"><table><thead><tr><th>Campaign</th><th>Advertiser</th><th>Status</th><th>Vehicles</th><th>Devices assigned</th><th>Pending</th><th>Failed</th><th>Schedule</th><th>Actions</th></tr></thead><tbody>
+      ${campaigns.map(c => `<tr><td><b>${esc(c.name)}</b>
+        <small style="display:block">Campaign: ${badge(c.status)}${c.phase && c.phase !== c.status ? ` · ${esc(c.phase)}` : ""}${c.budget ? ` · ₹${esc(String(c.budget))}` : ""}</small>
+        ${c.media && c.media.url ? `<small style="display:block"><a href="${esc(c.media.url)}" target="_blank" rel="noopener">Preview creative</a>${c.media.type ? ` · ${esc(c.media.type)}` : ""}</small>` : ""}
+        ${c.rejectionReason ? `<small style="display:block;color:#b42318">Rejected: ${esc(c.rejectionReason)}</small>` : ""}
+        <details style="margin-top:6px"><summary>Vehicle / screen assignments (${(c.assignments || []).length})</summary><div style="min-width:380px;padding:8px 0">${(c.assignments || []).map(a => {
+          const st = String(a.status || "");
+          const err = a.lastError && st !== "completed" ? a.lastError : null;
+          return `<div class="tg"><span><b>${esc(a.vehicleNo || "Vehicle")}</b><small style="display:block">${esc(a.deviceId || "Device")} · screen ${esc(a.screenId || "-")}</small><small style="display:block;color:var(--mute)">Assignment: ${esc(st)}${st === "completed" ? " (schedule ended)" : st === "cancelled" ? " (stopped)" : ""}</small>${err ? `<small style="display:block;color:#b42318">${esc(err)}</small>` : ""}</span><span>${badge(st)}${canReview && st === "failed" && a.retryable ? ` <button class="btn ghost" data-retry="${esc(a.id)}">Retry</button>` : ""}</span></div>`;
+        }).join("") || `<span class="muted">No device assignments yet.</span>`}</div></details></td>
+      <td>${esc(c.advertiser || "-")}<small style="display:block">${esc(c.advertiserEmail || "")}</small></td><td>${badge(c.status)}<small style="display:block;color:var(--mute)">Campaign</small></td><td>${c.selectedVehicles || 0} / ${c.autosBooked || 0}</td><td>${c.assignedDevices || 0}</td><td>${c.pendingAssignments || 0}</td><td>${c.failedAssignments || 0}</td>
       <td>${esc(c.startDate || "-")} – ${esc(c.endDate || "-")}<small style="display:block">${esc(c.startTime || "")} – ${esc(c.endTime || "")}</small></td>
       <td>${canReview && c.status === "Pending Approval" ? `<div class="row"><button class="btn" data-approve="${esc(c.id)}">Approve & assign</button><button class="btn ghost" data-reject="${esc(c.id)}">Reject</button></div>` : "—"}</td></tr>`).join("")}
       </tbody></table></div>${campaigns.length ? "" : `<div class="empty">No advertiser campaigns found.</div>`}</div>`;
@@ -1262,11 +1928,26 @@ const V = {
         if (!button) return;
         try {
           if (button.dataset.approve) {
-            const done = await API("POST", `/api/campaign-delivery/${encodeURIComponent(button.dataset.approve)}/approve`, {});
-            toast(`Approved; ${done.selectedVehicles} vehicle(s) targeted.`);
+            const campaign = campaigns.find(item => String(item.id) === button.dataset.approve);
+            openCampaignApproval(campaign, () => V.delivery());
+            return;
           } else if (button.dataset.reject) {
-            await API("POST", `/api/campaign-delivery/${encodeURIComponent(button.dataset.reject)}/reject`, { reason: "Rejected by administrator" });
-            toast("Campaign rejected.");
+            openModal(`<h3>Reject campaign?</h3><p>Rejected campaigns are never sent to CMS.</p>
+              <label for="crej">Rejection reason</label><textarea id="crej" rows="3" maxlength="500" required></textarea>
+              <p class="merr" id="merr"></p>
+              <div class="row"><button class="btn ghost" id="cx">Cancel</button><button class="btn danger" id="ok">Reject</button></div>`);
+            $("#cx").onclick = closeModal;
+            $("#ok").onclick = async () => {
+              const reason = ($("#crej").value || "").trim();
+              if (!reason) { $("#merr").textContent = "Enter a rejection reason."; return; }
+              try {
+                await API("POST", `/api/campaign-delivery/${encodeURIComponent(button.dataset.reject)}/reject`, { reason });
+                closeModal();
+                toast("Campaign rejected.");
+                await V.delivery();
+              } catch (err) { $("#merr").textContent = err.message; }
+            };
+            return;
           } else {
             await API("POST", `/api/campaign-delivery/${encodeURIComponent(button.dataset.retry)}/retry`, {});
             toast("Delivery retry scheduled.");
@@ -1403,13 +2084,21 @@ function logout() {
 document.querySelectorAll("[data-ic]").forEach(el => el.insertAdjacentHTML("afterbegin", ic(el.dataset.ic)));
 document.querySelectorAll(".lc").forEach(f => {
   f.onsubmit = async e => {
-    e.preventDefault(); const btn = f.querySelector(".btn"), err = f.querySelector(".merr"); btn.disabled = true; err.textContent = "";
+    e.preventDefault();
+    const btn = f.querySelector(".btn"), err = f.querySelector(".merr");
+    const portal = f.dataset.portal === "client" ? "client" : "admin";
+    const idleLabel = portal === "client" ? "Sign in as Advertiser" : "Sign in as Admin";
+    btn.disabled = true; err.textContent = "";
     try {
       btn.textContent = "Signing in…";
-      const r = await API("POST", "/api/login", { email: f.elements.email.value, password: f.elements.password.value, portal: f.dataset.portal });
+      const r = await API("POST", "/api/login", {
+        email: f.elements.email.value,
+        password: f.elements.password.value,
+        portal
+      });
       token = r.token; try { localStorage.setItem(TK, token); } catch (x) { /* ignore */ }
       await enter(r);
-    } catch (x) { err.textContent = x.message; } finally { btn.disabled = false; btn.textContent = "Sign in as Admin"; }
+    } catch (x) { err.textContent = x.message; } finally { btn.disabled = false; btn.textContent = idleLabel; }
   };
 });
 $("#side").onclick = e => {

@@ -22,6 +22,8 @@ class FakeQuery {
   in(column, values) { this.filters.push(row => values.includes(row[column])); return this; }
   lte(column, value) { this.filters.push(row => row[column] <= value); return this; }
   gte(column, value) { this.filters.push(row => row[column] >= value); return this; }
+  gt(column, value) { this.filters.push(row => row[column] > value); return this; }
+  limit(count) { this.limitCount = count; return this; }
   not(column, operator, value) {
     this.filters.push(row => operator === "is" && value === null ? row[column] !== null : true);
     return this;
@@ -47,6 +49,7 @@ class FakeQuery {
       const [column, ascending] = this.sort;
       rows = rows.slice().sort((a, b) => String(a[column]).localeCompare(String(b[column])) * (ascending ? 1 : -1));
     }
+    if (this.limitCount) rows = rows.slice(0, this.limitCount);
 
     if (this.operation === "insert" || this.operation === "upsert") {
       const written = [];
@@ -128,6 +131,9 @@ function fixture({ failFirstRequest = false } = {}) {
     campaign_target_vehicles: [],
     campaign_device_assignments: [],
     campaign_delivery_attempts: [],
+    campaign_delivery_runs: [],
+    campaign_playback_facts: [],
+    cms_playback_history: [],
     cms_ad_queue: []
   };
   const supabase = { from: table => new FakeQuery(db, table) };
@@ -139,6 +145,7 @@ function fixture({ failFirstRequest = false } = {}) {
       campaign.status = "Scheduled";
       return campaign;
     },
+    playbackAggregation: { run: async () => ({ upsertedFacts: 0 }) },
     env: { CMS_QUEUE_API_URL: "https://cms.example/api", CMS_INTERNAL_KEY: "server-secret" },
     fetchImpl: async (url, options) => {
       const body = JSON.parse(options.body);
@@ -254,6 +261,40 @@ test("approving a campaign assigns its two mapped screens once and tracks playba
   assert.equal(db.campaign_device_assignments.find(item => item.queue_item_id === db.cms_ad_queue[0].id).status, "completed");
 });
 
+test("approving a campaign can target the requested eligible Auto Number", async () => {
+  const { db, requests, delivery, campaign } = fixture();
+  campaign.autos_booked = 1;
+
+  const result = await delivery.approve(campaign.id, [" ka01-aa0002 "]);
+
+  assert.equal(result.selectedVehicles, 1);
+  assert.deepEqual(db.campaign_target_vehicles.map(item => item.vehicle_no), ["KA01AA0002"]);
+  assert.deepEqual(requests.map(request => request.body.screenId), [
+    "33333333-3333-4333-8333-333333333332"
+  ]);
+});
+
+test("campaign approval rejects duplicate, incomplete, and ineligible Auto Number selections", async () => {
+  const { db, delivery, campaign } = fixture();
+
+  await assert.rejects(
+    delivery.approve(campaign.id, ["KA01AA0001", " ka01-aa0001 "]),
+    /Each selected Auto Number must be unique/
+  );
+  await assert.rejects(
+    delivery.approve(campaign.id, ["KA01AA0001"]),
+    /Select exactly 2 Auto Number/
+  );
+  await assert.rejects(
+    delivery.approve(campaign.id, ["KA01AA0001", "KA09ZZ9999"]),
+    /not eligible or available/
+  );
+
+  assert.equal(campaign.status, "Pending Approval");
+  assert.equal(db.campaign_target_vehicles.length, 0);
+  assert.equal(db.campaign_device_assignments.length, 0);
+});
+
 test("unapproved campaigns and offline-but-registered devices are never dropped or delivered early", async () => {
   const { db, requests, delivery, campaign } = fixture();
   await delivery.runDue();
@@ -333,4 +374,196 @@ test("overlapping reservations prevent selecting the same vehicle for another ca
   );
   assert.equal(campaign.status, "Pending Approval");
   assert.equal(db.campaign_device_assignments.length, 0);
+});
+
+test("expired campaign is stopped and is not reactivated by a later run", async () => {
+  const { db, delivery, campaign } = fixture();
+  await delivery.approve(campaign.id);
+  assert.ok(db.cms_ad_queue.length >= 1);
+
+  campaign.start_date = "2020-01-01";
+  campaign.end_date = "2020-01-01";
+  campaign.start_time = "09:00";
+  campaign.end_time = "17:00";
+  campaign.status = "Active";
+
+  const first = await delivery.runDue();
+  assert.ok(first.campaignsExpired >= 1 || first.lifecycle?.completed >= 1);
+  assert.equal(db.campaigns[0].status, "Completed");
+  // Natural schedule end → assignment completed (not cancelled)
+  assert.ok(
+    db.campaign_device_assignments.every(item =>
+      ["completed", "failed"].includes(item.status)
+    )
+  );
+  assert.ok(
+    db.campaign_device_assignments.every(
+      item => item.status !== "cancelled" && !item.last_error
+    )
+  );
+  assert.ok(db.cms_ad_queue.some(item => item.status === "CANCELLED"));
+
+  const beforeStatus = db.campaigns[0].status;
+  const second = await delivery.runDue();
+  assert.equal(db.campaigns[0].status, beforeStatus);
+  assert.equal(db.campaigns[0].status, "Completed");
+  assert.equal(second.successfulAssignments, 0);
+});
+
+test("rejected campaign marks open assignments cancelled, not completed", async () => {
+  const { db, delivery, campaign } = fixture();
+  await delivery.approve(campaign.id);
+  campaign.status = "Rejected";
+  campaign.rejection_reason = "Creative policy";
+  await delivery.runDue();
+  assert.ok(
+    db.campaign_device_assignments.every(item => item.status === "cancelled")
+  );
+  assert.ok(
+    db.campaign_device_assignments.every(item =>
+      /Campaign is Rejected/i.test(String(item.last_error || ""))
+    )
+  );
+});
+
+test("permanent assignment failure stops retrying after max attempts", async () => {
+  const { db, delivery, campaign } = fixture();
+  campaign.status = "Scheduled";
+  const assignment = {
+    id: "assign-perm-1",
+    campaign_id: campaign.id,
+    screen_id: "33333333-3333-4333-8333-333333333331",
+    cms_vehicle_id: "11111111-1111-4111-8111-111111111111",
+    device_id: "device-1",
+    vehicle_no: "KA01AA0001",
+    status: "failed",
+    attempt_count: 8,
+    next_retry_at: null,
+    last_error: "CMS permanently unavailable",
+    queue_item_id: null
+  };
+  db.campaign_device_assignments.push(assignment);
+  const beforeAttempts = db.campaign_delivery_attempts.length;
+  await delivery.runDue();
+  assert.equal(assignment.attempt_count, 8);
+  assert.equal(db.campaign_delivery_attempts.length, beforeAttempts);
+  assert.equal(assignment.queue_item_id, null);
+});
+
+test("one failed assignment does not stop processing other campaigns", async () => {
+  const { db, delivery, campaign } = fixture();
+  const today = istNowParts().date;
+  const other = {
+    ...campaign,
+    id: "c99999999",
+    name: "Other campaign",
+    status: "Scheduled"
+  };
+  db.campaigns.push(other);
+  db.campaign_device_assignments.push(
+    {
+      id: "bad-assign",
+      campaign_id: campaign.id,
+      screen_id: "33333333-3333-4333-8333-333333333331",
+      cms_vehicle_id: "11111111-1111-4111-8111-111111111111",
+      status: "pending",
+      attempt_count: 0,
+      queue_item_id: null
+    },
+    {
+      id: "good-assign",
+      campaign_id: other.id,
+      screen_id: "33333333-3333-4333-8333-333333333332",
+      cms_vehicle_id: "22222222-2222-4222-8222-222222222222",
+      status: "pending",
+      attempt_count: 0,
+      queue_item_id: null
+    }
+  );
+  campaign.status = "Scheduled";
+  campaign.owner_id = "missing-owner";
+  other.owner_id = "owner-1";
+  other.start_date = today;
+  other.end_date = today;
+  other.start_time = "00:00";
+  other.end_time = "23:59";
+  other.media = { url: "https://cdn.example/other.mp4" };
+  other.ad_duration = 15;
+
+  const summary = await delivery.runDue();
+  assert.ok(summary.executionId);
+  assert.ok(["completed", "completed_with_errors"].includes(summary.status));
+  assert.equal(db.campaign_device_assignments.find(a => a.id === "good-assign").status, "queued");
+  assert.equal(db.cms_ad_queue.length, 1);
+});
+
+test("duplicate concurrent runDue skips while lock is held", async () => {
+  const { db, delivery } = fixture();
+  db.campaign_delivery_runs.push({
+    id: "held-run",
+    status: "running",
+    started_at: new Date().toISOString(),
+    locked_until: new Date(Date.now() + 120_000).toISOString()
+  });
+  const summary = await delivery.runDue();
+  assert.equal(summary.status, "skipped");
+  assert.equal(summary.executionId, "held-run");
+});
+
+test("scheduler recovers after a stale failed lock window", async () => {
+  const { db, delivery, campaign } = fixture();
+  db.campaign_delivery_runs.push({
+    id: "stale-run",
+    status: "running",
+    started_at: new Date(Date.now() - 10 * 60_000).toISOString(),
+    locked_until: new Date(Date.now() - 60_000).toISOString()
+  });
+  campaign.status = "Scheduled";
+  await delivery.approve(campaign.id);
+  const summary = await delivery.runDue();
+  assert.notEqual(summary.status, "skipped");
+  assert.ok(summary.successfulAssignments >= 1 || summary.assignmentsProcessed >= 1);
+});
+
+test("runDue returns a structured execution summary", async () => {
+  const { delivery } = fixture();
+  const summary = await delivery.runDue();
+  for (const key of [
+    "executionId",
+    "startedAt",
+    "completedAt",
+    "status",
+    "campaignsChecked",
+    "campaignsActivated",
+    "campaignsExpired",
+    "assignmentsProcessed",
+    "successfulAssignments",
+    "failedAssignments",
+    "retryAttempts",
+    "playbackRecordsReconciled",
+    "errors"
+  ]) {
+    assert.ok(key in summary, `missing ${key}`);
+  }
+  assert.equal(Array.isArray(summary.errors), true);
+});
+
+test("maintenance and suspended devices are not allocated on approve", async () => {
+  const { db, delivery, campaign } = fixture();
+  db.admin_dm_devices.forEach(d => {
+    d.lifecycle_status = "maintenance";
+  });
+  await assert.rejects(
+    delivery.approve(campaign.id),
+    /only 0 eligible|eligible, available mapped vehicles/i
+  );
+  assert.equal(db.campaign_device_assignments.length, 0);
+
+  db.admin_dm_devices.forEach(d => {
+    d.lifecycle_status = "suspended";
+  });
+  await assert.rejects(
+    delivery.approve(campaign.id),
+    /only 0 eligible|eligible, available mapped vehicles/i
+  );
 });

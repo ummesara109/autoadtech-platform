@@ -1187,6 +1187,13 @@ async function api(req, res, pathname) {
       return send(res, 200, result);
     }
 
+    if (m === "POST" && parts[2] === "session-logout") {
+      const b = await readBody(req);
+      const result = await cmsGps.sessionLogoutFromCms(b);
+      if (result.error) throw E(result.code || 400, result.error);
+      return send(res, 200, result);
+    }
+
     if (m === "GET" && (parts[2] === "fleet" || !parts[2])) {
       return send(res, 200, cmsGps.listFleet());
     }
@@ -1226,16 +1233,25 @@ async function api(req, res, pathname) {
   }
 
   if (parts[0] === "campaign-delivery" && parts[1] === "run" && m === "GET") {
-    const expected = process.env.CRON_SECRET;
-    const provided = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
-    const providedBytes = Buffer.from(provided);
-    const expectedBytes = Buffer.from(expected || "");
-    if (!expected || !provided ||
-        providedBytes.length !== expectedBytes.length ||
-        !crypto.timingSafeEqual(providedBytes, expectedBytes)) {
-      throw E(expected ? 401 : 503, "Campaign delivery scheduler authentication failed");
-    }
-    return send(res, 200, await campaignDelivery.runDue());
+    const authz = require("./cron-auth").verifyCronSecret(req);
+    if (!authz.ok) throw E(authz.code, authz.error);
+    const started = Date.now();
+    const summary = await campaignDelivery.runDue();
+    console.log(
+      JSON.stringify({
+        type: "campaign-delivery-cron",
+        executionId: summary.executionId,
+        status: summary.status,
+        ms: Date.now() - started,
+        campaignsChecked: summary.campaignsChecked,
+        campaignsActivated: summary.campaignsActivated,
+        campaignsExpired: summary.campaignsExpired,
+        successfulAssignments: summary.successfulAssignments,
+        failedAssignments: summary.failedAssignments,
+        errorCount: (summary.errors || []).length
+      })
+    );
+    return send(res, 200, summary);
   }
 
   const au = auth(req);
@@ -1252,7 +1268,8 @@ async function api(req, res, pathname) {
     }
     if (au.role === "Viewer") throw E(403, "Not allowed");
     if (m === "POST" && parts[2] === "approve") {
-      return send(res, 200, await campaignDelivery.approve(parts[1]));
+      const body = await readBody(req);
+      return send(res, 200, await campaignDelivery.approve(parts[1], body.vehicleNumbers));
     }
     if (m === "POST" && parts[2] === "reject") {
       const body = await readBody(req);
@@ -1261,6 +1278,67 @@ async function api(req, res, pathname) {
     if (m === "POST" && parts[2] === "retry") {
       return send(res, 200, await campaignDelivery.retry(parts[1]));
     }
+    throw E(405, "Method not allowed");
+  }
+
+  /* Platform-wide verified device playback (not audience impressions). */
+  if (col === "playback-analytics") {
+    if (au.portal !== "admin") throw E(403, "Not allowed");
+    if (m === "POST" && parts[1] === "sync") {
+      if (au.role === "Viewer") throw E(403, "Not allowed");
+      return send(res, 200, await campaignDelivery.syncPlayback());
+    }
+    if (m === "GET" && !parts[1]) {
+      try {
+        await campaignDelivery.syncPlayback();
+      } catch (_) {
+        /* Report still works from last materialized facts. */
+      }
+      return send(res, 200, await campaignDelivery.playbackReport());
+    }
+    throw E(405, "Method not allowed");
+  }
+
+  /* Advertiser KYC verification — reuses advertiser-bridge against users.verification. */
+  if (col === "advertiser-verification") {
+    if (au.portal !== "admin") throw E(403, "Not allowed");
+
+    if (m === "GET" && !parts[1]) {
+      const url = new URL(req.url, "http://localhost");
+      const status = url.searchParams.get("status") || "";
+      const all = await advertiserBridge.listVerificationQueue();
+      const totals = {
+        pending: all.filter(a => a.verification.status === "under_review").length,
+        verified: all.filter(a => a.verification.status === "verified").length,
+        rejected: all.filter(a => a.verification.status === "rejected").length
+      };
+      const advertisers = status
+        ? all.filter(a => a.verification.status === status)
+        : all;
+      return send(res, 200, { advertisers, totals });
+    }
+
+    if (au.role === "Viewer") throw E(403, "Not allowed");
+
+    if (m === "POST" && parts[1] && parts[2] === "approve") {
+      const saved = await advertiserBridge.decideVerification(parts[1], "verified");
+      audit(au.name, `advertiser-verification: approved "${saved.name}"`, ip);
+      return send(res, 200, saved);
+    }
+
+    if (m === "POST" && parts[1] && parts[2] === "reject") {
+      const body = await readBody(req);
+      const reason = String(body.reason || body.note || "").trim();
+      if (!reason) throw E(400, "Enter a rejection note.");
+      const saved = await advertiserBridge.decideVerification(
+        parts[1],
+        "rejected",
+        reason
+      );
+      audit(au.name, `advertiser-verification: rejected "${saved.name}"`, ip);
+      return send(res, 200, saved);
+    }
+
     throw E(405, "Method not allowed");
   }
 
@@ -1343,7 +1421,22 @@ async function api(req, res, pathname) {
     throw E(403, "Not allowed");
   }
 
-  if (m === "GET" && col === "live") {
+  if (m === "GET" && col === "live" && parts[1] === "history") {
+    if (au.portal !== "admin") throw E(403, "Not allowed");
+    const url = new URL(req.url || "/", "http://localhost");
+    const auto = url.searchParams.get("auto") || url.searchParams.get("autoNumber");
+    const limit = url.searchParams.get("limit");
+    if (!auto) throw E(400, "auto query parameter is required");
+    const history = await cmsGps.listGpsHistory(auto, {
+      limit: limit ? Number(limit) : 200
+    });
+    return send(res, 200, {
+      autoNumber: cmsGps.normalizeAutoNumber(auto),
+      ...history
+    });
+  }
+
+  if (m === "GET" && col === "live" && !parts[1]) {
     /*
       Continuous LIVE GPS (Phase 1 backend / Phase 2 UI):
       - Prefer cms_admin_vehicle_gps (device_gps) over sim
@@ -1374,17 +1467,21 @@ async function api(req, res, pathname) {
         let lat;
         let lng;
         let speed;
+        let headingDeg = null;
         let lastSeenAt;
         let source = "stored";
         let autoNumber = null;
         let accuracyM = null;
         let trackingActive = false;
+        let trackingSessionId = null;
+        let locationSource = null;
         let online = false;
         let lastUpdated = d.lastSeenAt || null;
         // CP-55: real CMS currentlyPlaying (piggybacked on GPS), never Admin campaigns
         let ad = null;
         let adMediaUrl = null;
         let adUpdatedAt = null;
+        let cmsSessionActive = null;
 
         if (
           cmsFix &&
@@ -1395,12 +1492,18 @@ async function api(req, res, pathname) {
           lat = cmsFix.lat;
           lng = cmsFix.lng;
           speed = Math.max(0, Number(cmsFix.speed_kmh) || 0);
+          headingDeg =
+            cmsFix.heading_deg != null && Number.isFinite(Number(cmsFix.heading_deg))
+              ? Number(cmsFix.heading_deg)
+              : null;
           lastSeenAt = cmsFix.updated_at || cmsFix.recorded_at;
           lastUpdated = lastSeenAt;
           source = "device_gps";
           autoNumber = cmsFix.auto_number_norm;
           accuracyM = cmsFix.accuracy_m;
           trackingActive = cmsFix.tracking_active !== false;
+          trackingSessionId = cmsFix.tracking_session_id || null;
+          locationSource = cmsFix.location_source || null;
           const age = now - Date.parse(lastUpdated || 0);
           online =
             trackingActive && Number.isFinite(age) && age <= threshold;
@@ -1408,6 +1511,9 @@ async function api(req, res, pathname) {
             ad = cmsFix.current_ad_title || cmsFix.current_ad_id;
             adMediaUrl = cmsFix.current_ad_media_url || null;
             adUpdatedAt = cmsFix.current_ad_updated_at || null;
+          }
+          if (cmsFix.cms_session_active != null) {
+            cmsSessionActive = !!cmsFix.cms_session_active;
           }
         } else if (s) {
           lat = s.lat;
@@ -1429,6 +1535,42 @@ async function api(req, res, pathname) {
           }
         }
 
+        // Separate statuses: GPS tracking ≠ CMS OTP session ≠ advertisement.
+        let gpsTrackingStatus = "Offline";
+        if (source === "device_gps") {
+          if (online && trackingActive) gpsTrackingStatus = "Live";
+          else if (trackingActive) gpsTrackingStatus = "Stale";
+          else gpsTrackingStatus = "Offline";
+        }
+
+        let cmsSessionStatus = "Logged out";
+        if (cmsSessionActive === true) {
+          cmsSessionStatus = "Active";
+        } else if (cmsSessionActive === false) {
+          cmsSessionStatus = "Logged out";
+        } else {
+          // Fallback: player heartbeat / device online (not GPS).
+          const hbAge = d.lastSeenAt ? now - Date.parse(d.lastSeenAt) : NaN;
+          if (
+            d.status === "Online" ||
+            (Number.isFinite(hbAge) && hbAge <= threshold)
+          ) {
+            cmsSessionStatus = "Active";
+          }
+        }
+
+        let advertisementStatus = "Unknown";
+        if (ad && adUpdatedAt) {
+          const adAge = now - Date.parse(adUpdatedAt);
+          if (Number.isFinite(adAge) && adAge <= threshold) {
+            advertisementStatus = "Playing";
+          } else {
+            advertisementStatus = "Stopped";
+          }
+        } else if (source === "device_gps" && trackingActive) {
+          advertisementStatus = "Stopped";
+        }
+
         return {
           id: d.id,
           dev: d.dev,
@@ -1441,16 +1583,23 @@ async function api(req, res, pathname) {
           lat,
           lng,
           speed,
+          headingDeg,
           accuracyM,
           lastSeenAt,
           lastUpdated,
           trackingActive,
+          trackingSessionId,
+          locationSource,
           online,
           stale: source === "device_gps" ? !online : null,
           source,
           ad,
           adMediaUrl,
-          adUpdatedAt
+          adUpdatedAt,
+          gpsTrackingStatus,
+          cmsSessionStatus,
+          advertisementStatus,
+          cmsSessionActive
         };
       })
     });

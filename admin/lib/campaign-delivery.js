@@ -1,5 +1,12 @@
 "use strict";
 
+const {
+  createLifecycleSync,
+  lifecyclePhase,
+  STATUSES
+} = require("./campaign-lifecycle");
+const { isLifecycleCampaignEligible } = require("./device-identity");
+
 const RETRY_BASE_MS = 30 * 1000;
 const RETRY_MAX_MS = 60 * 60 * 1000;
 
@@ -20,6 +27,28 @@ function unwrap(result, context) {
 
 function normalized(value) {
   return String(value || "").trim().toLocaleLowerCase("en");
+}
+
+function normalizedAutoNumber(value) {
+  return String(value || "").replace(/[^a-z0-9]/gi, "").toUpperCase();
+}
+
+function requestedAutoNumbers(value, count) {
+  if (value == null || (Array.isArray(value) && value.length === 0)) return null;
+  if (!Array.isArray(value)) {
+    throw failure(400, "Auto Numbers must be provided as a list.");
+  }
+  const numbers = value.map(normalizedAutoNumber);
+  if (numbers.some(number => !number)) {
+    throw failure(400, "Enter a valid Auto Number for every selected vehicle.");
+  }
+  if (new Set(numbers).size !== numbers.length) {
+    throw failure(400, "Each selected Auto Number must be unique.");
+  }
+  if (numbers.length !== count) {
+    throw failure(400, `Select exactly ${count} Auto Number(s) for this campaign.`);
+  }
+  return numbers;
 }
 
 function validDate(value) {
@@ -79,6 +108,53 @@ function istNowParts(date = new Date()) {
   };
 }
 
+/** Campaign ended by schedule (or already Completed) — not a manual cancel. */
+function isNaturalCampaignEnd(campaign, state) {
+  return (
+    campaign.status === "Completed" ||
+    campaign.status === "Expired" ||
+    state === "expired"
+  );
+}
+
+/** Hard stop that should mark assignments cancelled (not completed). */
+function isForcedCampaignStop(campaign) {
+  return ["Rejected", "Failed", "Cancelled", "Canceled"].includes(
+    campaign.status
+  );
+}
+
+/**
+ * Close an open assignment after stopping CMS delivery.
+ * Natural schedule end → completed; reject/fail/cancel → cancelled.
+ */
+function assignmentClosePatch(assignment, { outcome, note }) {
+  const now = new Date().toISOString();
+  const patch = {
+    status: outcome,
+    next_retry_at: null,
+    updated_at: now
+  };
+  if (outcome === "completed") {
+    patch.completed_at = assignment.completed_at || now;
+    patch.last_error = null;
+  } else {
+    patch.last_error = note || null;
+  }
+  return patch;
+}
+
+/** Prior bug: natural end wrote status=cancelled + "Campaign is Completed." */
+function isMislabeledNaturalEnd(assignment) {
+  if (!assignment || assignment.status !== "cancelled") return false;
+  const err = String(assignment.last_error || "");
+  return (
+    /^Campaign is Completed\.?$/i.test(err) ||
+    err === "expired" ||
+    /^Campaign ended/i.test(err)
+  );
+}
+
 function scheduleState(campaign, now = new Date()) {
   if (!["Scheduled", "Approved", "Active"].includes(campaign.status)) {
     return "inactive";
@@ -125,7 +201,17 @@ function scheduleState(campaign, now = new Date()) {
   return "active";
 }
 
-function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.fetch, env = process.env }) {
+function createCampaignDelivery({
+  supabase,
+  decideCampaign,
+  fetchImpl = global.fetch,
+  env = process.env,
+  playbackAggregation = null
+}) {
+  const playback =
+    playbackAggregation ||
+    require("./playback-aggregation").createPlaybackAggregation({ supabase });
+  const lifecycle = createLifecycleSync({ supabase, scheduleState });
   async function getCampaign(id) {
     const { data, error } = await supabase
       .from("campaigns")
@@ -137,7 +223,7 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
     return data;
   }
 
-  async function resolveTargets(campaign) {
+  async function resolveTargets(campaign, selectedAutoNumbers) {
     const [{ data: location, error: locationError }, vehicleResult, linkResult,
       cmsVehicleResult, screenResult, operatorResult, screenAssignmentResult,
       deviceResult, conflictResult] = await Promise.all([
@@ -200,6 +286,11 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
     const eligible = [];
 
     for (const device of devices) {
+      // Lifecycle gate: only active/activated DM devices get new allocations.
+      // Offline heartbeat does not block reservation (autos are often offline
+      // until the trip starts); suspended/maintenance/revoked never allocate.
+      if (!isLifecycleCampaignEligible(device.lifecycle_status)) continue;
+
       const adminVehicleId = String(device.vehicle_id || "");
       const adminVehicle = adminVehicleById.get(adminVehicleId);
       if (!adminVehicle || normalized(adminVehicle.status) !== "active") continue;
@@ -242,6 +333,20 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
     if (!Number.isInteger(requested) || requested < 1) {
       throw failure(409, "Campaign has an invalid requested vehicle count.");
     }
+    if (selectedAutoNumbers) {
+      const eligibleByNumber = new Map(
+        eligible.map(target => [normalizedAutoNumber(target.vehicleNo), target])
+      );
+      const selected = selectedAutoNumbers.map(number => eligibleByNumber.get(number));
+      const unavailable = selectedAutoNumbers.filter((number, index) => !selected[index]);
+      if (unavailable.length) {
+        throw failure(
+          409,
+          `Selected Auto Number(s) are not eligible or available for this campaign location: ${unavailable.join(", ")}.`
+        );
+      }
+      return selected;
+    }
     if (eligible.length < requested) {
       throw failure(
         409,
@@ -251,16 +356,29 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
     return eligible.slice(0, requested);
   }
 
-  async function ensureTargets(campaign) {
+  async function ensureTargets(campaign, selectedAutoNumbers) {
     const { data: existing, error: existingError } = await supabase
       .from("campaign_target_vehicles")
       .select("*")
       .eq("campaign_id", campaign.id)
       .eq("status", "reserved");
     if (existingError) throw new Error(`Campaign target lookup failed: ${existingError.message}`);
-    if (existing && existing.length) return existing;
+    if (existing && existing.length) {
+      if (selectedAutoNumbers) {
+        const existingNumbers = new Set(
+          existing.map(target => normalizedAutoNumber(target.vehicle_no))
+        );
+        if (
+          existingNumbers.size !== selectedAutoNumbers.length ||
+          selectedAutoNumbers.some(number => !existingNumbers.has(number))
+        ) {
+          throw failure(409, "This campaign already has different vehicle targets.");
+        }
+      }
+      return existing;
+    }
 
-    const selected = await resolveTargets(campaign);
+    const selected = await resolveTargets(campaign, selectedAutoNumbers);
     const rows = selected.map(target => ({
       campaign_id: campaign.id,
       admin_vehicle_id: target.adminVehicleId,
@@ -541,121 +659,402 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
     }
   }
 
-  async function runDue() {
-    await reconcileQueue();
-    const { data: campaigns, error: campaignError } = await supabase
-      .from("campaigns")
-      .select("*")
-      .in("status", ["Scheduled", "Approved", "Active", "Paused", "Rejected", "Cancelled", "Canceled", "Expired", "Completed"]);
-    if (campaignError) throw new Error(`Campaign dispatch lookup failed: ${campaignError.message}`);
-    const ownerIds = [...new Set((campaigns || []).map(campaign => campaign.owner_id).filter(Boolean))];
-    let owners = [];
-    if (ownerIds.length) {
-      const { data, error } = await supabase
-        .from("users")
-        .select("id, name, company")
-        .in("id", ownerIds);
-      if (error) throw new Error(`Campaign advertiser lookup failed: ${error.message}`);
-      owners = data || [];
-    }
-    const ownerById = new Map(owners.map(owner => [String(owner.id), owner]));
-    const campaignById = new Map((campaigns || []).map(campaign => {
-      const owner = ownerById.get(String(campaign.owner_id)) || {};
-      return [String(campaign.id), {
-        ...campaign,
-        advertiser_name: owner.company || owner.name || ""
-      }];
-    }));
-    const { data: assignments, error: assignmentError } = await supabase
-      .from("campaign_device_assignments")
-      .select("*")
-      .in("status", ["pending", "failed", "queued", "delivered"]);
-    if (assignmentError) throw new Error(`Pending assignment lookup failed: ${assignmentError.message}`);
+  const LOCK_MS = 4 * 60 * 1000;
 
-    let accepted = 0;
-    for (const assignment of assignments || []) {
-      const campaign = campaignById.get(String(assignment.campaign_id));
-      if (!campaign) continue;
-      const state = scheduleState(campaign);
-      const terminal =
-        ["Rejected", "Cancelled", "Canceled", "Expired", "Completed"].includes(campaign.status) ||
-        state === "expired";
-      if (terminal) {
-        if (["pending", "failed"].includes(assignment.status)) {
-          const { error } = await supabase
-            .from("campaign_device_assignments")
-            .update({ status: "cancelled", last_error: state, updated_at: new Date().toISOString() })
-            .eq("id", assignment.id);
-          if (error) throw new Error(`Expired assignment update failed: ${error.message}`);
+  async function claimSchedulerLock() {
+    const now = new Date();
+    const lockedUntil = new Date(now.getTime() + LOCK_MS).toISOString();
+    try {
+      const { data: active, error: activeError } = await supabase
+        .from("campaign_delivery_runs")
+        .select("id, locked_until, status")
+        .eq("status", "running")
+        .gt("locked_until", now.toISOString())
+        .order("started_at", { ascending: false })
+        .limit(1);
+      if (activeError) {
+        if (/campaign_delivery_runs|does not exist|schema cache/i.test(activeError.message)) {
+          return { id: null, skipped: false, lockUnavailable: true };
         }
+        throw new Error(`Scheduler lock lookup failed: ${activeError.message}`);
       }
-      if (
-        state !== "active" &&
-        assignment.queue_item_id &&
-        ["queued", "delivered"].includes(assignment.status)
-      ) {
-        let queueState;
-        try {
-          queueState = await cancelCmsQueue(assignment);
-        } catch (error) {
-          const { error: updateError } = await supabase
-            .from("campaign_device_assignments")
-            .update({
-              last_error: `Queue cancellation pending: ${String(error.message || error).slice(0, 900)}`,
-              updated_at: new Date().toISOString()
-            })
-            .eq("id", assignment.id);
-          if (updateError) throw new Error(`Queue cancellation error could not be recorded: ${updateError.message}`);
-          continue;
+      if ((active || []).length) {
+        return { id: active[0].id, skipped: true };
+      }
+      const { data: inserted, error: insertError } = await supabase
+        .from("campaign_delivery_runs")
+        .insert({
+          status: "running",
+          started_at: now.toISOString(),
+          locked_until: lockedUntil
+        })
+        .select("id, started_at")
+        .maybeSingle();
+      if (insertError) {
+        if (/campaign_delivery_runs|does not exist|schema cache/i.test(insertError.message)) {
+          return { id: null, skipped: false, lockUnavailable: true };
         }
-        if (queueState.status === "CANCELLED" || queueState.cancelledId) {
-          const { error: updateError } = await supabase
-            .from("campaign_device_assignments")
-            .update({
-              status: "cancelled",
-              last_error: terminal ? state : "Campaign is not currently active.",
-              updated_at: new Date().toISOString()
-            })
-            .eq("id", assignment.id);
-          if (updateError) throw new Error(`Campaign cancellation state could not be saved: ${updateError.message}`);
-          assignment.status = "cancelled";
-        }
+        throw new Error(`Scheduler lock claim failed: ${insertError.message}`);
       }
-      if (terminal) {
-        const { error: targetError } = await supabase
-          .from("campaign_target_vehicles")
-          .update({ status: "released" })
-          .eq("campaign_id", campaign.id)
-          .eq("status", "reserved");
-        if (targetError) throw new Error(`Campaign inventory release failed: ${targetError.message}`);
-        continue;
+      return { id: inserted?.id || null, skipped: false, startedAt: inserted?.started_at || now.toISOString() };
+    } catch (error) {
+      if (/campaign_delivery_runs|does not exist|schema cache/i.test(error.message)) {
+        return { id: null, skipped: false, lockUnavailable: true };
       }
-      if (state !== "active") continue;
-      if (["pending", "failed"].includes(assignment.status)) {
-        if (!campaign.advertiser_name) {
-          const { error } = await supabase
-            .from("campaign_device_assignments")
-            .update({
-              status: "failed",
-              last_error: "Campaign advertiser name is unavailable.",
-              next_retry_at: null,
-              updated_at: new Date().toISOString()
-            })
-            .eq("id", assignment.id);
-          if (error) throw new Error(`Campaign advertiser validation failed: ${error.message}`);
-          continue;
-        }
-        if (await dispatch(campaign, assignment)) accepted += 1;
-      }
+      throw error;
     }
-    return { processed: assignments?.length || 0, queueRequests: accepted };
   }
 
-  async function approve(campaignId) {
+  async function finishSchedulerLock(runId, status, summary, errorMessage) {
+    if (!runId) return;
+    await supabase
+      .from("campaign_delivery_runs")
+      .update({
+        status,
+        completed_at: new Date().toISOString(),
+        locked_until: new Date().toISOString(),
+        summary,
+        error: errorMessage ? String(errorMessage).slice(0, 1000) : null
+      })
+      .eq("id", runId);
+  }
+
+  async function runDue() {
+    const startedAt = new Date().toISOString();
+    const errors = [];
+    const lock = await claimSchedulerLock();
+    if (lock.skipped) {
+      return {
+        executionId: lock.id,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        status: "skipped",
+        campaignsChecked: 0,
+        campaignsActivated: 0,
+        campaignsExpired: 0,
+        assignmentsProcessed: 0,
+        successfulAssignments: 0,
+        failedAssignments: 0,
+        retryAttempts: 0,
+        playbackRecordsReconciled: 0,
+        errors: ["Another campaign-delivery run is already in progress."]
+      };
+    }
+
+    const executionId = lock.id || `local-${Date.now()}`;
+    let playbackSync = null;
+    let lifecycleSync = { activated: 0, completed: 0 };
+    let accepted = 0;
+    let failedAssignments = 0;
+    let retryAttempts = 0;
+    let assignmentsProcessed = 0;
+    let campaignsChecked = 0;
+    let expiredCampaigns = 0;
+
+    try {
+      try {
+        await reconcileQueue();
+      } catch (error) {
+        errors.push(`reconcileQueue: ${error.message}`);
+      }
+
+      // Backward-compatible heal: natural end used to write cancelled + "Campaign is Completed."
+      try {
+        const { data: mislabeled } = await supabase
+          .from("campaign_device_assignments")
+          .select("id, status, last_error, completed_at")
+          .eq("status", "cancelled")
+          .in("last_error", [
+            "Campaign is Completed.",
+            "Campaign is Completed",
+            "expired"
+          ]);
+        for (const row of mislabeled || []) {
+          if (!isMislabeledNaturalEnd(row)) continue;
+          const now = new Date().toISOString();
+          await supabase
+            .from("campaign_device_assignments")
+            .update({
+              status: "completed",
+              last_error: null,
+              completed_at: row.completed_at || now,
+              next_retry_at: null,
+              updated_at: now
+            })
+            .eq("id", row.id);
+        }
+      } catch (error) {
+        errors.push(`healNaturalEnd: ${error.message}`);
+      }
+
+      try {
+        playbackSync = await playback.run();
+      } catch (error) {
+        playbackSync = {
+          error: error.message,
+          note: "Verified playback aggregation skipped."
+        };
+        errors.push(`playback: ${error.message}`);
+      }
+
+      const { data: campaigns, error: campaignError } = await supabase
+        .from("campaigns")
+        .select("*")
+        .in("status", [
+          "Scheduled",
+          "Approved",
+          "Active",
+          "Paused",
+          "Rejected",
+          "Cancelled",
+          "Canceled",
+          "Expired",
+          "Completed",
+          "Failed"
+        ]);
+      if (campaignError) throw new Error(`Campaign dispatch lookup failed: ${campaignError.message}`);
+      campaignsChecked = (campaigns || []).length;
+
+      const ownerIds = [...new Set((campaigns || []).map(campaign => campaign.owner_id).filter(Boolean))];
+      let owners = [];
+      if (ownerIds.length) {
+        const { data, error } = await supabase
+          .from("users")
+          .select("id, name, company")
+          .in("id", ownerIds);
+        if (error) throw new Error(`Campaign advertiser lookup failed: ${error.message}`);
+        owners = data || [];
+      }
+      const ownerById = new Map(owners.map(owner => [String(owner.id), owner]));
+      const campaignById = new Map((campaigns || []).map(campaign => {
+        const owner = ownerById.get(String(campaign.owner_id)) || {};
+        return [String(campaign.id), {
+          ...campaign,
+          advertiser_name: owner.company || owner.name || ""
+        }];
+      }));
+
+      const { data: assignments, error: assignmentError } = await supabase
+        .from("campaign_device_assignments")
+        .select("*")
+        .in("status", ["pending", "failed", "queued", "delivered"]);
+      if (assignmentError) throw new Error(`Pending assignment lookup failed: ${assignmentError.message}`);
+      assignmentsProcessed = (assignments || []).length;
+
+      const assignmentsByCampaign = new Map();
+      (assignments || []).forEach(assignment => {
+        const key = String(assignment.campaign_id);
+        if (!assignmentsByCampaign.has(key)) assignmentsByCampaign.set(key, []);
+        assignmentsByCampaign.get(key).push(assignment);
+      });
+
+      try {
+        lifecycleSync = await lifecycle.syncFromSchedule(
+          [...campaignById.values()],
+          assignmentsByCampaign
+        );
+      } catch (error) {
+        lifecycleSync = { error: error.message };
+        errors.push(`lifecycle: ${error.message}`);
+      }
+
+      for (const assignment of assignments || []) {
+        try {
+          const campaign = campaignById.get(String(assignment.campaign_id));
+          if (!campaign) continue;
+
+          const state = scheduleState(campaign);
+          const naturalEnd = isNaturalCampaignEnd(campaign, state);
+          const forcedStop = isForcedCampaignStop(campaign);
+          const terminal =
+            naturalEnd ||
+            forcedStop ||
+            ["Expired", "Completed"].includes(campaign.status) ||
+            state === "expired";
+
+          // Never deliver rejected / completed / failed / cancelled campaigns.
+          if (
+            ["Rejected", "Completed", "Failed", "Cancelled", "Canceled", "Expired"].includes(
+              campaign.status
+            ) ||
+            naturalEnd
+          ) {
+            if (["pending", "failed", "queued", "delivered"].includes(assignment.status)) {
+              if (assignment.queue_item_id && ["queued", "delivered"].includes(assignment.status)) {
+                try { await cancelCmsQueue(assignment); } catch (_) { /* still close assignment */ }
+              }
+              const outcome = naturalEnd || campaign.status === "Completed" || campaign.status === "Expired"
+                ? "completed"
+                : "cancelled";
+              const note =
+                outcome === "cancelled"
+                  ? `Campaign is ${campaign.status}.`
+                  : null;
+              const patch = assignmentClosePatch(assignment, { outcome, note });
+              await supabase
+                .from("campaign_device_assignments")
+                .update(patch)
+                .eq("id", assignment.id);
+              assignment.status = outcome;
+              if (outcome === "completed") expiredCampaigns += 1;
+            }
+            if (terminal) {
+              const { error: targetError } = await supabase
+                .from("campaign_target_vehicles")
+                .update({ status: "released" })
+                .eq("campaign_id", campaign.id)
+                .eq("status", "reserved");
+              if (targetError) throw new Error(`Campaign inventory release failed: ${targetError.message}`);
+            }
+            continue;
+          }
+
+          if (terminal) {
+            expiredCampaigns += 1;
+            if (["pending", "failed"].includes(assignment.status)) {
+              const outcome = naturalEnd ? "completed" : "cancelled";
+              const note = naturalEnd
+                ? null
+                : forcedStop
+                  ? `Campaign is ${campaign.status}.`
+                  : state;
+              const { error } = await supabase
+                .from("campaign_device_assignments")
+                .update(assignmentClosePatch(assignment, { outcome, note }))
+                .eq("id", assignment.id);
+              if (error) throw new Error(`Expired assignment update failed: ${error.message}`);
+              assignment.status = outcome;
+            }
+          }
+
+          // Pause / outside hours: stop queued CMS items; keep PLAYING until CMS finishes.
+          // Natural end already handled above. Paused → cancel unplayed queue as cancelled.
+          if (
+            state !== "active" &&
+            assignment.queue_item_id &&
+            ["queued", "delivered"].includes(assignment.status)
+          ) {
+            let queueState;
+            try {
+              queueState = await cancelCmsQueue(assignment);
+            } catch (error) {
+              const { error: updateError } = await supabase
+                .from("campaign_device_assignments")
+                .update({
+                  last_error: `Queue cancellation pending: ${String(error.message || error).slice(0, 900)}`,
+                  updated_at: new Date().toISOString()
+                })
+                .eq("id", assignment.id);
+              if (updateError) throw new Error(`Queue cancellation error could not be recorded: ${updateError.message}`);
+              continue;
+            }
+            if (queueState.status === "CANCELLED" || queueState.cancelledId) {
+              const paused = campaign.status === "Paused";
+              const outcome = naturalEnd ? "completed" : "cancelled";
+              const note = naturalEnd
+                ? null
+                : paused
+                  ? "Campaign paused — unplayed queue stopped."
+                  : "Campaign is not currently active.";
+              const { error: updateError } = await supabase
+                .from("campaign_device_assignments")
+                .update(assignmentClosePatch(assignment, { outcome, note }))
+                .eq("id", assignment.id);
+              if (updateError) throw new Error(`Campaign cancellation state could not be saved: ${updateError.message}`);
+              assignment.status = outcome;
+            }
+          }
+
+          if (terminal) {
+            const { error: targetError } = await supabase
+              .from("campaign_target_vehicles")
+              .update({ status: "released" })
+              .eq("campaign_id", campaign.id)
+              .eq("status", "reserved");
+            if (targetError) throw new Error(`Campaign inventory release failed: ${targetError.message}`);
+            continue;
+          }
+
+          // Asia/Kolkata schedule gate — do not activate/dispatch before start.
+          if (state !== "active") continue;
+
+          if (["pending", "failed"].includes(assignment.status)) {
+            if (assignment.status === "failed") retryAttempts += 1;
+            if (!campaign.advertiser_name) {
+              const { error } = await supabase
+                .from("campaign_device_assignments")
+                .update({
+                  status: "failed",
+                  last_error: "Campaign advertiser name is unavailable.",
+                  next_retry_at: null,
+                  updated_at: new Date().toISOString()
+                })
+                .eq("id", assignment.id);
+              if (error) throw new Error(`Campaign advertiser validation failed: ${error.message}`);
+              failedAssignments += 1;
+              continue;
+            }
+            const ok = await dispatch(campaign, assignment);
+            if (ok) accepted += 1;
+            else failedAssignments += 1;
+          }
+        } catch (error) {
+          failedAssignments += 1;
+          errors.push(`assignment ${assignment.id}: ${error.message}`);
+        }
+      }
+
+      const summary = {
+        executionId,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        status: errors.length ? "completed_with_errors" : "completed",
+        campaignsChecked,
+        campaignsActivated: lifecycleSync.activated || 0,
+        campaignsExpired: (lifecycleSync.completed || 0) + expiredCampaigns,
+        assignmentsProcessed,
+        successfulAssignments: accepted,
+        failedAssignments,
+        retryAttempts,
+        playbackRecordsReconciled: playbackSync?.upsertedFacts || 0,
+        queueRequests: accepted,
+        processed: assignmentsProcessed,
+        playback: playbackSync,
+        lifecycle: lifecycleSync,
+        errors
+      };
+      await finishSchedulerLock(lock.id, "completed", summary, null);
+      return summary;
+    } catch (error) {
+      const summary = {
+        executionId,
+        startedAt,
+        completedAt: new Date().toISOString(),
+        status: "failed",
+        campaignsChecked,
+        campaignsActivated: lifecycleSync.activated || 0,
+        campaignsExpired: lifecycleSync.completed || 0,
+        assignmentsProcessed,
+        successfulAssignments: accepted,
+        failedAssignments,
+        retryAttempts,
+        playbackRecordsReconciled: playbackSync?.upsertedFacts || 0,
+        errors: [...errors, error.message]
+      };
+      await finishSchedulerLock(lock.id, "failed", summary, error.message);
+      throw error;
+    }
+  }
+
+  async function approve(campaignId, vehicleNumbers) {
     const campaign = await getCampaign(campaignId);
     if (!["Pending Approval", "Scheduled", "Approved", "Active"].includes(campaign.status)) {
       throw failure(409, "Only pending or previously approved campaigns can be assigned.");
     }
+    const selectedAutoNumbers = requestedAutoNumbers(
+      vehicleNumbers,
+      Number(campaign.autos_booked)
+    );
     if (!campaign.media || typeof campaign.media.url !== "string" ||
         !/^https?:\/\//i.test(campaign.media.url)) {
       throw failure(409, "Campaign creative is unavailable.");
@@ -684,7 +1083,7 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
     if (scheduleState({ ...campaign, status: "Scheduled" }) === "expired") {
       throw failure(409, "Campaign end date or operating hours have already passed.");
     }
-    const targets = await ensureTargets(campaign);
+    const targets = await ensureTargets(campaign, selectedAutoNumbers);
     if (campaign.status === "Pending Approval") {
       await decideCampaign(campaign.id, "Scheduled");
     }
@@ -700,7 +1099,9 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
   }
 
   async function reject(campaignId, reason) {
-    return decideCampaign(campaignId, "Rejected", reason || "Rejected by administrator");
+    const clean = String(reason || "").trim();
+    if (!clean) throw failure(400, "Enter a rejection reason.");
+    return decideCampaign(campaignId, "Rejected", clean);
   }
 
   async function retry(assignmentId) {
@@ -745,7 +1146,7 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
     if (ownerIds.length) {
       const { data, error } = await supabase
         .from("users")
-        .select("id, name, company")
+        .select("id, name, email, company")
         .in("id", ownerIds);
       if (error) throw new Error(`Campaign advertiser lookup failed: ${error.message}`);
       owners = data || [];
@@ -766,35 +1167,75 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
     const output = (campaigns || []).map(campaign => {
       const owner = ownerById.get(String(campaign.owner_id)) || {};
       const items = assignmentsByCampaign.get(String(campaign.id)) || [];
+      const media = campaign.media || {};
       return {
         id: campaign.id,
         name: campaign.name,
+        description: campaign.description || "",
         advertiser: owner.company || owner.name || "",
+        advertiserEmail: owner.email || "",
+        advertiserName: owner.name || "",
+        company: owner.company || "",
         status: campaign.status,
+        phase: lifecyclePhase(campaign, items),
         location: campaign.location,
+        budget: Number(campaign.budget) || 0,
+        adDuration: campaign.ad_duration,
+        frequency: campaign.frequency,
         autosBooked: campaign.autos_booked,
         selectedVehicles: targetsByCampaign.get(String(campaign.id)) || 0,
-        assignedDevices: items.filter(item => ["queued", "delivered", "completed"].includes(item.status)).length,
+        assignedDevices: items.filter(item => {
+          const st = isMislabeledNaturalEnd(item) ? "completed" : item.status;
+          return ["queued", "delivered", "completed"].includes(st);
+        }).length,
         pendingAssignments: items.filter(item => item.status === "pending").length,
         failedAssignments: items.filter(item => ["failed"].includes(item.status)).length,
+        cancelledAssignments: items.filter(item =>
+          item.status === "cancelled" && !isMislabeledNaturalEnd(item)
+        ).length,
+        completedAssignments: items.filter(item =>
+          item.status === "completed" || isMislabeledNaturalEnd(item)
+        ).length,
         startDate: campaign.start_date,
         endDate: campaign.end_date,
         startTime: campaign.start_time,
         endTime: campaign.end_time,
-        assignments: items.map(item => ({
-          id: item.id,
-          vehicleNo: item.vehicle_no,
-          deviceId: item.device_id,
-          screenId: item.screen_id,
-          status: item.status,
-          attemptCount: item.attempt_count || 0,
-          retryable: !item.queue_item_id && (item.attempt_count || 0) < 8,
-          lastError: item.last_error || null
-        }))
+        submittedAt: campaign.submitted_at,
+        decidedAt: campaign.decided_at,
+        rejectionReason: campaign.rejection_reason || "",
+        media: {
+          url: media.url || "",
+          type: media.type || "",
+          name: media.name || ""
+        },
+        assignments: items.map(item => {
+          const healed = isMislabeledNaturalEnd(item);
+          const status = healed ? "completed" : item.status;
+          return {
+            id: item.id,
+            vehicleNo: item.vehicle_no,
+            deviceId: item.device_id,
+            screenId: item.screen_id,
+            status,
+            attemptCount: item.attempt_count || 0,
+            retryable:
+              !item.queue_item_id &&
+              status === "failed" &&
+              (item.attempt_count || 0) < 8,
+            // Only surface real failures — not natural completion notes
+            lastError:
+              healed || status === "completed"
+                ? null
+                : item.last_error || null,
+            completedAt: item.completed_at || null
+          };
+        })
       };
     });
     return {
       campaigns: output,
+      authoritative: "campaigns",
+      note: "Advertiser campaigns table is authoritative. admin_campaigns is legacy demo CRM only.",
       totals: {
         selectedVehicles: (targets || []).length,
         assignedDevices: (assignments || []).filter(item =>
@@ -803,16 +1244,29 @@ function createCampaignDelivery({ supabase, decideCampaign, fetchImpl = global.f
         pendingAssignments: (assignments || []).filter(item =>
           item.status === "pending"
         ).length,
-        failedAssignments: (assignments || []).filter(item => item.status === "failed").length
+        failedAssignments: (assignments || []).filter(item => item.status === "failed").length,
+        pendingApproval: output.filter(c => c.status === STATUSES.PENDING_APPROVAL).length
       }
     };
   }
 
-  return { approve, reject, retry, list, runDue };
+  return {
+    approve,
+    reject,
+    retry,
+    list,
+    runDue,
+    syncPlayback: () => playback.run(),
+    playbackReport: () => playback.platformReport()
+  };
 }
 
 module.exports = {
   createCampaignDelivery,
   scheduleState,
-  istNowParts
+  istNowParts,
+  isNaturalCampaignEnd,
+  isForcedCampaignStop,
+  isMislabeledNaturalEnd,
+  assignmentClosePatch
 };

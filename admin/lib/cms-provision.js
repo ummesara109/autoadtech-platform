@@ -11,6 +11,9 @@
 
 const crypto = require("crypto");
 const cmsGps = require("./cms-gps");
+const {
+  ensureDmDeviceForVehicle
+} = require("./device-identity");
 
 const CMS_MIGRATIONS_HINT = [
   "CMS login tables are missing on Admin Supabase.",
@@ -647,11 +650,23 @@ async function provisionVehicleForCms(db, vehicle, opts = {}) {
       vehicle
     );
 
+    // Authoritative campaign/CMS identity is admin_dm_devices.device_id.
+    // Legacy admin_devices.dev stays as Live map marker (marker_dev_id).
+    const dm = await ensureDmDeviceForVehicle({
+      vehicleId: vehicle.id,
+      vehicleNo: vehicle.no,
+      markerDevId: device ? device.dev : null,
+      name: vehicle.owner
+        ? `${vehicle.owner} display`
+        : `${autoNorm} display`
+    });
+    const linkDeviceId = dm.deviceId || (device ? String(device.dev) : null);
+
     const link = await cmsGps.upsertLinkRow({
       id: `link-${autoNorm.toLowerCase()}`,
       auto_number_norm: autoNorm,
       admin_vehicle_id: String(vehicle.id),
-      admin_device_id: device ? String(device.dev) : null,
+      admin_device_id: linkDeviceId,
       cms_vehicle_id: String(cmsVehicleId),
       cms_screen_id: String(scrId),
       status: "Active"
@@ -668,7 +683,10 @@ async function provisionVehicleForCms(db, vehicle, opts = {}) {
       cmsVehicleId: String(cmsVehicleId),
       cmsOperatorId: String(opId),
       cmsScreenId: String(scrId),
-      adminDeviceId: device ? device.dev : null,
+      adminDeviceId: linkDeviceId,
+      markerDevId: device ? String(device.dev) : null,
+      dmDevicePk: dm.devicePk || null,
+      dmCreated: !!dm.created,
       deviceCreated,
       phoneSource: phone.phoneSource,
       linkId: link && link.id,

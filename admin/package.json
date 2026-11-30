@@ -7,9 +7,16 @@
   "scripts": {
     "start": "node server.js",
     "dev": "node server.js",
-    "check": "node --check lib/core.js && node --check lib/cms-gps.js && node --check lib/cms-provision.js && node --check api/index.js && node --check server.js",
+    "check": "node --check lib/core.js && node --check lib/cms-gps.js && node --check lib/cms-provision.js && node --check lib/device-identity.js && node --check lib/playback-aggregation.js && node --check lib/campaign-lifecycle.js && node --check lib/campaign-delivery.js && node --check lib/cron-auth.js && node --check config/advertiser-bridge.js && node --check api/index.js && node --check server.js",
     "test:cms-provision": "node --test test/cms-provision.test.js",
-    "test:campaign-delivery": "node --test test/campaign-delivery.test.js"
+    "test:campaign-delivery": "node --test test/campaign-delivery.test.js",
+    "test:advertiser-verification": "node --test test/advertiser-verification.test.js",
+    "test:playback-aggregation": "node --test test/playback-aggregation.test.js",
+    "test:campaign-lifecycle": "node --test test/campaign-lifecycle.test.js",
+    "test:cron-auth": "node --test test/cron-auth.test.js",
+    "test:device-identity": "node --test test/device-identity.test.js",
+    "test:live-tracking": "node --test test/live-auto-tracking.test.js",
+    "cron:delivery": "node scripts/run-campaign-delivery-cron.mjs"
   },
   "engines": {
     "node": ">=18.11"
