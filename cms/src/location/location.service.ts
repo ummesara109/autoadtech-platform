@@ -53,6 +53,30 @@ export class LocationService {
   }
 
   async upsertFromSession(session: SessionPayload, dto: UpsertLocationDto) {
+    return this.upsertFromAuth(
+      {
+        kind: 'otp',
+        vehicleId: session.operator.vehicleId,
+        autoNumber: session.operator.autoNumber,
+        screenId: session.screen?.id || null,
+        operatorId: session.operator.id,
+        deviceId: dto.deviceId?.trim() || null,
+      },
+      dto,
+    );
+  }
+
+  async upsertFromAuth(
+    auth: {
+      kind: 'otp' | 'tracking';
+      vehicleId: string;
+      autoNumber: string;
+      screenId?: string | null;
+      deviceId?: string | null;
+      operatorId?: string | null;
+    },
+    dto: UpsertLocationDto,
+  ) {
     if (!Number.isFinite(dto.lat) || !Number.isFinite(dto.lng)) {
       throw new BadRequestException('Invalid coordinates');
     }
@@ -72,56 +96,119 @@ export class LocationService {
       throw new BadRequestException('Invalid accuracy');
     }
 
+    const speedKmh =
+      dto.speedKmh === undefined || dto.speedKmh === null
+        ? null
+        : Number(dto.speedKmh);
+    if (speedKmh !== null && (!Number.isFinite(speedKmh) || speedKmh < 0)) {
+      throw new BadRequestException('Invalid speedKmh');
+    }
+
+    const headingDeg =
+      dto.headingDeg === undefined || dto.headingDeg === null
+        ? null
+        : Number(dto.headingDeg);
+    if (
+      headingDeg !== null &&
+      (!Number.isFinite(headingDeg) || headingDeg < 0 || headingDeg > 360)
+    ) {
+      throw new BadRequestException('Invalid headingDeg');
+    }
+
+    const trackingSessionId = dto.trackingSessionId?.trim() || null;
+    // Prefer client tag (android_fgs / ios_core_location / browser).
+    // Tracking-token uploads without a tag are native (not browser).
+    const locationSource =
+      dto.locationSource?.trim() ||
+      (auth.kind === 'tracking' ? 'native_tracking' : null);
+
     const now = new Date().toISOString();
     const row: LiveVehicleLocation = {
-      vehicleId: session.operator.vehicleId,
-      autoNumber: session.operator.autoNumber,
-      deviceId: dto.deviceId?.trim() || null,
+      vehicleId: auth.vehicleId,
+      autoNumber: auth.autoNumber,
+      deviceId: dto.deviceId?.trim() || auth.deviceId || null,
       lat: dto.lat,
       lng: dto.lng,
       accuracyM,
+      speedKmh,
+      headingDeg,
       recordedAt: recordedAt.toISOString(),
       lastUpdated: now,
       trackingActive: true,
       source: 'device_gps',
+      trackingSessionId,
+      locationSource,
     };
 
     this.store.upsert(row);
     await this.persist(row);
 
-    const currentAd = await this.currentAdForScreen(session.screen?.id);
+    const currentAd = auth.screenId
+      ? await this.currentAdForScreen(auth.screenId)
+      : await this.currentAdForScreen(undefined);
 
-    // Keep retrying transient Admin failures, and report when forwarding is pending.
     const adminForwarded = await this.adminGps.forwardUpsert({
+      autoNumber: auth.autoNumber,
+      cmsVehicleId: auth.vehicleId,
+      vehicleId: auth.vehicleId,
+      cmsScreenId: auth.screenId || undefined,
+      screenId: auth.screenId || undefined,
+      lat: row.lat,
+      lng: row.lng,
+      accuracy: row.accuracyM,
+      speedKmh: row.speedKmh,
+      headingDeg: row.headingDeg,
+      recordedAt: row.recordedAt,
+      lastUpdated: row.lastUpdated,
+      deviceId: row.deviceId,
+      trackingSessionId: row.trackingSessionId,
+      locationSource: row.locationSource,
+      trackingActive: true,
+      source: 'device_gps',
+      currentAd,
+      // OTP ingest proves CMS session; tracking-token ingest leaves prior flag.
+      ...(auth.kind === 'otp' ? { cmsSessionActive: true } : {}),
+    });
+
+    return { ...this.toPublic(row), adminForwarded, authKind: auth.kind };
+  }
+
+  /**
+   * CMS OTP logout: mark Admin CMS session inactive and clear Now playing,
+   * without stopping independent vehicle GPS tracking.
+   */
+  async markCmsSessionLoggedOut(session: SessionPayload) {
+    await this.adminGps.forwardSessionLogout({
       autoNumber: session.operator.autoNumber,
       cmsVehicleId: session.operator.vehicleId,
       vehicleId: session.operator.vehicleId,
       cmsScreenId: session.screen?.id,
       screenId: session.screen?.id,
-      lat: row.lat,
-      lng: row.lng,
-      accuracy: row.accuracyM,
-      recordedAt: row.recordedAt,
-      lastUpdated: row.lastUpdated,
-      deviceId: row.deviceId,
-      trackingActive: true,
-      source: 'device_gps',
-      currentAd,
     });
-
-    return { ...this.toPublic(row), adminForwarded };
   }
 
   async stopForSession(session: SessionPayload) {
-    const row = this.store.markInactive(session.operator.vehicleId);
+    return this.stopForVehicleAuth({
+      vehicleId: session.operator.vehicleId,
+      autoNumber: session.operator.autoNumber,
+      screenId: session.screen?.id,
+    });
+  }
+
+  async stopForVehicleAuth(auth: {
+    vehicleId: string;
+    autoNumber: string;
+    screenId?: string | null;
+  }) {
+    const row = this.store.markInactive(auth.vehicleId);
     if (row) {
       await this.persist(row);
       await this.adminGps.forwardStop({
-        autoNumber: session.operator.autoNumber,
-        cmsVehicleId: session.operator.vehicleId,
-        vehicleId: session.operator.vehicleId,
-        cmsScreenId: session.screen?.id,
-        screenId: session.screen?.id,
+        autoNumber: auth.autoNumber || row.autoNumber,
+        cmsVehicleId: auth.vehicleId,
+        vehicleId: auth.vehicleId,
+        cmsScreenId: auth.screenId || undefined,
+        screenId: auth.screenId || undefined,
       });
       return this.toPublic(row);
     }
@@ -133,35 +220,35 @@ export class LocationService {
           tracking_active: false,
           updated_at: new Date().toISOString(),
         })
-        .eq('vehicle_id', session.operator.vehicleId)
+        .eq('vehicle_id', auth.vehicleId)
         .select('*')
         .maybeSingle();
       if (data) {
         const mapped = this.fromDb(data);
         this.store.upsert(mapped);
         await this.adminGps.forwardStop({
-          autoNumber: session.operator.autoNumber,
-          cmsVehicleId: session.operator.vehicleId,
-          vehicleId: session.operator.vehicleId,
-          cmsScreenId: session.screen?.id,
-          screenId: session.screen?.id,
+          autoNumber: auth.autoNumber || mapped.autoNumber,
+          cmsVehicleId: auth.vehicleId,
+          vehicleId: auth.vehicleId,
+          cmsScreenId: auth.screenId || undefined,
+          screenId: auth.screenId || undefined,
         });
         return this.toPublic(mapped);
       }
     }
 
     await this.adminGps.forwardStop({
-      autoNumber: session.operator.autoNumber,
-      cmsVehicleId: session.operator.vehicleId,
-      vehicleId: session.operator.vehicleId,
-      cmsScreenId: session.screen?.id,
-      screenId: session.screen?.id,
+      autoNumber: auth.autoNumber,
+      cmsVehicleId: auth.vehicleId,
+      vehicleId: auth.vehicleId,
+      cmsScreenId: auth.screenId || undefined,
+      screenId: auth.screenId || undefined,
     });
 
     return {
       ok: true,
       trackingActive: false,
-      vehicleId: session.operator.vehicleId,
+      vehicleId: auth.vehicleId,
     };
   }
 
@@ -283,6 +370,8 @@ export class LocationService {
             lat: row.lat,
             lng: row.lng,
             accuracy_m: row.accuracyM,
+            speed_kmh: row.speedKmh,
+            heading_deg: row.headingDeg,
             recorded_at: row.recordedAt,
             updated_at: row.lastUpdated,
             tracking_active: row.trackingActive,
@@ -311,6 +400,14 @@ export class LocationService {
         data.accuracy_m == null || data.accuracy_m === ''
           ? null
           : Number(data.accuracy_m),
+      speedKmh:
+        data.speed_kmh == null || data.speed_kmh === ''
+          ? null
+          : Number(data.speed_kmh),
+      headingDeg:
+        data.heading_deg == null || data.heading_deg === ''
+          ? null
+          : Number(data.heading_deg),
       recordedAt: String(data.recorded_at ?? data.updated_at),
       lastUpdated: String(data.updated_at ?? data.recorded_at),
       trackingActive: Boolean(data.tracking_active),

@@ -63,6 +63,8 @@ export type LookupResponse = {
   autoNumber: string;
   devMode: boolean;
   localDevelopmentAuth?: boolean;
+  /** Present only for local/demo OTP modes — never returned for real SMS. */
+  devOtpHint?: string;
 };
 
 export type Screen = {
@@ -267,8 +269,12 @@ export const api = {
       lat: number;
       lng: number;
       accuracy?: number;
+      speedKmh?: number;
+      headingDeg?: number;
       recordedAt?: string;
       deviceId?: string;
+      trackingSessionId?: string;
+      locationSource?: string;
     },
   ) =>
     request<{
@@ -291,6 +297,31 @@ export const api = {
       method: 'POST',
       token,
     }),
+
+  /** Mint opaque device tracking credential (OTP session). Native prefers this path. */
+  mintTrackingCredential: (token: string | undefined, deviceId: string) =>
+    request<{
+      trackingToken: string;
+      expiresAt: string;
+      vehicleId: string;
+      autoNumber: string;
+      deviceId: string;
+    }>('/api/location/tracking-credential', {
+      method: 'POST',
+      token,
+      body: JSON.stringify({ deviceId }),
+    }),
+
+  /** Revoke device tracking credential + mark GPS inactive (Stop Vehicle Tracking). */
+  revokeTrackingCredential: (token: string | undefined, deviceId?: string) =>
+    request<{ revoked: boolean; trackingActive?: boolean }>(
+      '/api/location/tracking-credential/revoke',
+      {
+        method: 'POST',
+        token,
+        body: JSON.stringify(deviceId ? { deviceId } : {}),
+      },
+    ),
 
   /** Admin / local fleet snapshot (CMS_DEV_AUTH open). */
   locationFleet: () =>

@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Install NiyoAds CMS Mobile</title>
+  <style>
+    :root { color-scheme: dark; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: system-ui, sans-serif;
+      background: #050e0a;
+      color: #e8f5ef;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+    }
+    main { max-width: 22rem; width: 100%; text-align: center; }
+    h1 { font-size: 1.35rem; margin: 0 0 0.5rem; }
+    p { opacity: 0.85; line-height: 1.45; margin: 0 0 1.25rem; }
+    a.btn {
+      display: block;
+      background: #1db954;
+      color: #04140c;
+      font-weight: 700;
+      text-decoration: none;
+      padding: 0.95rem 1rem;
+      border-radius: 12px;
+      margin-bottom: 0.75rem;
+    }
+    a.btn.secondary {
+      background: transparent;
+      color: #e8f5ef;
+      border: 1px solid #2a4a3a;
+    }
+    ol { text-align: left; opacity: 0.9; line-height: 1.5; padding-left: 1.2rem; }
+    .warn {
+      margin-top: 1rem;
+      padding: 0.75rem;
+      border-radius: 10px;
+      background: #1a2a20;
+      font-size: 0.85rem;
+      text-align: left;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Install Flutter app</h1>
+    <p>Do <strong>not</strong> use plain <code>:4173</code> — that is the website and can show a white page on phone.</p>
+    <a class="btn" href="/install/app-debug.apk" download="niyo-cms-mobile.apk">
+      Download APK (Flutter)
+    </a>
+    <ol>
+      <li>Tap Download APK.</li>
+      <li>Open the file → Install.</li>
+      <li>Open the <strong>NiyoAds</strong> app icon (not Chrome).</li>
+      <li>OTP login → tracking starts in background.</li>
+    </ol>
+    <p class="warn">
+      If download does nothing: on the PC open
+      <code>C:\Users\DELL\Downloads\niyo-cms-mobile.apk</code>
+      and share it to the phone (Nearby Share / WhatsApp).
+    </p>
+  </main>
+</body>
+</html>

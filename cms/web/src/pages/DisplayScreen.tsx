@@ -1,12 +1,29 @@
-import { useEffect, useRef, useState, type SyntheticEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError, api, type DashboardResponse } from '../lib/api';
-import { clearSession, loadSession } from '../lib/session';
 import {
-  getSilentGpsError,
+  clearSession,
+  hasSessionCredential,
+  loadSession,
+} from '../lib/session';
+import {
+  endCmsSessionKeepTracking,
   startSilentGps,
   stopSilentGps,
 } from '../lib/silentGps';
+import {
+  advanceOfflineSnapshot,
+  cacheAssignedVideos,
+  cachedNativeVideoUrl,
+  cleanupUnassignedImages,
+  isCampaignExpired,
+  loadDisplaySnapshot,
+  pendingPlaybackEvents,
+  queuePlaybackEvent,
+  removePlaybackEvent,
+  saveDisplaySnapshot,
+} from '../lib/displayOffline';
+import { useOnline } from '../hooks/useOnline';
 
 /** Top-left corner long-press (ms) to open operator chrome — not discoverable by passengers. */
 const OPS_LONG_PRESS_MS = 2800;
@@ -19,19 +36,6 @@ const POLL_BACKOFF_MAX_MS = 30_000;
 const IMAGE_DEFAULT_DWELL_MS = 15_000;
 /** Image creatives only — videos must not enter Cache Storage (Range breakage). */
 const MEDIA_CACHE = 'cms-ad-media-images-v2';
-/** Same demo OTP as login (`OtpPage` / API seed). */
-const DEFAULT_LOGOUT_OTP = '123456';
-const OTP_LEN = 6;
-
-/** Demo OTP 123456; override with VITE_LOGOUT_OTP or ?logoutOtp= / ?otp= */
-function resolveLogoutOtp(search: URLSearchParams): string {
-  const fromQuery = (search.get('logoutOtp') ?? search.get('otp') ?? '').trim();
-  if (/^\d{6}$/.test(fromQuery)) return fromQuery;
-  const fromEnv = String(import.meta.env.VITE_LOGOUT_OTP ?? '').trim();
-  if (/^\d{6}$/.test(fromEnv)) return fromEnv;
-  return DEFAULT_LOGOUT_OTP;
-}
-
 function isPlayableMediaUrl(url: string | null | undefined): url is string {
   if (!url || typeof url !== 'string') return false;
   const trimmed = url.trim();
@@ -76,6 +80,21 @@ function requestDisplayFullscreen(el: HTMLElement | null) {
  */
 async function warmCreativeUrl(url: string) {
   if (!url || isVideoUrl(url)) return;
+  // Cross-origin campaign creatives (Supabase) — warm via plain fetch only.
+  // Do not Cache API them; SW/cache mismatches cause black Display frames.
+  try {
+    if (/^https?:\/\//i.test(url) && typeof window !== 'undefined') {
+      const absolute = new URL(url, window.location.href);
+      if (absolute.origin !== window.location.origin) {
+        void fetch(url, { mode: 'no-cors', credentials: 'omit' }).catch(
+          () => undefined,
+        );
+        return;
+      }
+    }
+  } catch {
+    return;
+  }
   if (typeof caches === 'undefined') return;
   try {
     const cache = await caches.open(MEDIA_CACHE);
@@ -114,17 +133,17 @@ async function tryPlay(el: HTMLVideoElement | null) {
 }
 
 /**
- * Full-viewport landscape ad player (always horizontal — no H/V toggle).
- * Portrait phones: CSS-rotate stage 90° (+ best-effort orientation.lock) so playback
- * looks like landscape fullscreen; object-fit: contain (whole creative, no cover crop).
- * Log out visible ~1 min after load; then long-press / brief corner tap / ?ops=1.
- * Logout requires demo OTP 123456 (same as login). Dual video slots for seamless swaps.
- * Ad stage blocks all touch; only Log out (when visible) and OTP dialog stay interactive.
+ * Full-viewport ad player. Phone installs stay portrait (vertical).
+ * Pass ?landscape=1 to restore the old portrait→landscape CSS rotate for
+ * vehicle landscape tablets. Dual video slots keep ad playback seamless;
+ * the ad stage blocks passenger touch input.
  */
 export function DisplayScreen() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const session = loadSession();
+  const online = useOnline();
+  const screenId = session?.screen?.id;
   const rootRef = useRef<HTMLDivElement>(null);
   const slotRefs = [
     useRef<HTMLVideoElement>(null),
@@ -136,45 +155,63 @@ export function DisplayScreen() {
   const missingMediaHandled = useRef<string | null>(null);
   const imageTimer = useRef<number | null>(null);
   const pollBackoff = useRef(POLL_ONLINE_MS);
+  const playbackSyncInFlight = useRef(false);
   const activeSlotRef = useRef<0 | 1>(0);
   const playingIdRef = useRef<string | null>(null);
   const swapGenRef = useRef(0);
-  const [data, setData] = useState<DashboardResponse | null>(null);
+  const startedPlaybackIds = useRef(new Set<string>());
+  const [data, setData] = useState<DashboardResponse | null>(() =>
+    !navigator.onLine ? loadDisplaySnapshot(screenId) : null,
+  );
   // After login/display load: Log out visible for OPS_VISIBLE_MS (1 min). ?ops=0 forces hidden.
   const [opsOpen, setOpsOpen] = useState(() => {
     const v = searchParams.get('ops') ?? searchParams.get('unlock');
     if (v === '0' || v === 'false') return false;
     return true;
   });
-  const [otpOpen, setOtpOpen] = useState(false);
-  const [otpDigits, setOtpDigits] = useState('');
-  const [otpError, setOtpError] = useState<string | null>(null);
+  const [logoutConfirmOpen, setLogoutConfirmOpen] = useState(false);
   const [mediaError, setMediaError] = useState(false);
-  const [gpsError, setGpsError] = useState(getSilentGpsError);
   const [activeSlot, setActiveSlot] = useState<0 | 1>(0);
   const [slotSrc, setSlotSrc] = useState<[string | null, string | null]>([
     null,
     null,
   ]);
   const [imageSrc, setImageSrc] = useState<string | null>(null);
+  const [imageReadyId, setImageReadyId] = useState<string | null>(null);
+  const [offlineVideo, setOfflineVideo] = useState<{
+    queueItemId: string;
+    url: string;
+  } | null>(null);
   const [viewportPortrait, setViewportPortrait] = useState(() =>
     typeof window !== 'undefined'
       ? window.matchMedia('(orientation: portrait)').matches
       : false,
   );
-  const expectedLogoutOtp = resolveLogoutOtp(searchParams);
+  const [locationReady, setLocationReady] = useState(false);
+  const [locationDenied, setLocationDenied] = useState(false);
+  const [locationRequesting, setLocationRequesting] = useState(false);
+  const [locationAttempt, setLocationAttempt] = useState(0);
+  const hasCredential = hasSessionCredential(session);
 
-  useEffect(() => {
-    const onGpsStatus = (event: Event) => {
-      setGpsError(
-        (event as CustomEvent<{ error: string | null }>).detail.error,
-      );
-    };
-    window.addEventListener('niyoads:gps-status', onGpsStatus);
-    return () => window.removeEventListener('niyoads:gps-status', onGpsStatus);
-  }, []);
+  // Default: keep phone vertical. Opt into landscape rotate with ?landscape=1
   const rotateStage =
-    viewportPortrait && searchParams.get('noRotate') !== '1';
+    viewportPortrait && searchParams.get('landscape') === '1';
+
+  function applyDashboard(dash: DashboardResponse) {
+    if (screenId && dash.screen.id === screenId) {
+      try {
+        saveDisplaySnapshot(screenId, dash);
+      } catch (error) {
+        console.warn('Display queue snapshot could not be persisted', error);
+      }
+      if (data) {
+        void cleanupUnassignedImages(data, dash).catch((error: unknown) => {
+          console.warn('Expired image creatives could not be cleaned up', error);
+        });
+      }
+    }
+    setData(dash);
+  }
 
   function clearOpsHideTimer() {
     if (opsHideTimer.current) {
@@ -195,55 +232,67 @@ export function DisplayScreen() {
     setOpsOpen(true);
   }
 
-  function openLogoutOtp() {
+  function openLogoutConfirmation() {
     clearOpsHideTimer();
-    setOtpDigits('');
-    setOtpError(null);
-    setOtpOpen(true);
+    setLogoutConfirmOpen(true);
   }
 
-  function closeLogoutOtp() {
-    setOtpOpen(false);
-    setOtpDigits('');
-    setOtpError(null);
+  function closeLogoutConfirmation() {
+    setLogoutConfirmOpen(false);
     if (opsOpen) scheduleOpsHide();
   }
 
-  function appendOtpDigit(d: string) {
-    setOtpError(null);
-    setOtpDigits((prev) => {
-      if (prev.length >= OTP_LEN) return prev;
-      const next = prev + d;
-      if (next.length === expectedLogoutOtp.length) {
-        window.setTimeout(() => verifyLogoutOtp(next), 0);
-      }
-      return next;
-    });
-  }
-
-  function backspaceOtp() {
-    setOtpError(null);
-    setOtpDigits((prev) => prev.slice(0, -1));
-  }
-
-  function verifyLogoutOtp(digits: string) {
-    if (digits === expectedLogoutOtp) {
-      void doLogout();
+  const requestLocationAccess = useCallback(async () => {
+    if (!hasCredential) return;
+    const token = session?.accessToken;
+    setLocationRequesting(true);
+    setLocationDenied(false);
+    // PWA / Chrome: geolocation requires a secure context (HTTPS or localhost).
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      setLocationDenied(true);
+      setLocationRequesting(false);
       return;
     }
-    setOtpError('Incorrect OTP');
-    setOtpDigits('');
-  }
-
-  function submitLogoutOtp() {
-    verifyLogoutOtp(otpDigits);
-  }
+    if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
+      setLocationDenied(true);
+      setLocationRequesting(false);
+      return;
+    }
+    try {
+      await new Promise<void>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(
+          () => resolve(),
+          (error) => reject(error),
+          { enableHighAccuracy: true, maximumAge: 0, timeout: 20_000 },
+        );
+      });
+      setLocationReady(true);
+      void startSilentGps(token);
+    } catch (error) {
+      if (
+        error instanceof GeolocationPositionError &&
+        error.code === error.PERMISSION_DENIED
+      ) {
+        setLocationDenied(true);
+      } else {
+        // Timeout / temporary unavailable — still start watch; Admin may go Live shortly.
+        setLocationReady(true);
+        void startSilentGps(token);
+      }
+    } finally {
+      setLocationRequesting(false);
+    }
+  }, [hasCredential, session?.accessToken]);
 
   async function doLogout() {
     const token = session?.accessToken;
-    // Stop silent GPS before clearing session (token still needed for /location/stop).
-    void stopSilentGps(token);
-    // Leave the display immediately — don't block on network logout.
+    setLogoutConfirmOpen(false);
+    // PWA: stop browser GPS before clearing session (OTP Bearer required for /location/stop).
+    try {
+      await stopSilentGps(token);
+    } catch {
+      /* ignore */
+    }
     clearSession();
     navigate('/', { replace: true });
     if (token) {
@@ -256,31 +305,44 @@ export function DisplayScreen() {
   }
 
   useEffect(() => {
-    if (!session?.accessToken) {
+    if (!hasCredential) {
       navigate('/', { replace: true });
       return;
     }
-    // Resume silent GPS if page reloaded while session alive (no GPS UI).
-    void startSilentGps(session.accessToken);
+    void requestLocationAccess();
+  }, [hasCredential, locationAttempt, navigate, requestLocationAccess]);
+
+  useEffect(() => {
+    if (!hasCredential || !locationReady) {
+      return;
+    }
 
     let cancelled = false;
     let timer: number | undefined;
 
     async function load() {
       try {
+        if (navigator.onLine) await syncPendingPlaybackEvents();
         const dash = await api.dashboard(session!.accessToken);
         if (!cancelled) {
-          setData(dash);
+          applyDashboard(dash);
           pollBackoff.current = POLL_ONLINE_MS;
         }
       } catch (err) {
         if (!cancelled) {
           // Keep last dashboard snapshot when offline; only clear creative on auth loss.
-          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-            void stopSilentGps(session?.accessToken);
+          if (
+            err instanceof ApiError &&
+            (err.status === 401 || err.status === 403)
+          ) {
+            void endCmsSessionKeepTracking();
             clearSession();
             navigate('/', { replace: true });
             return;
+          }
+          if (!data && screenId) {
+            const cached = loadDisplaySnapshot(screenId);
+            if (cached) applyDashboard(cached);
           }
           pollBackoff.current = Math.min(
             pollBackoff.current * 1.5,
@@ -300,7 +362,7 @@ export function DisplayScreen() {
       cancelled = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, []);
+  }, [locationReady, online]);
 
   // Soft-lock: discourage accidental leave. Cannot block Android system nav / Home.
   useEffect(() => {
@@ -313,14 +375,22 @@ export function DisplayScreen() {
     const guardToken = 'cms-display-kiosk';
     try {
       if (window.history.state?.cmsDisplayKiosk !== true) {
-        window.history.pushState({ cmsDisplayKiosk: true, guardToken }, '', window.location.href);
+        window.history.pushState(
+          { cmsDisplayKiosk: true, guardToken },
+          '',
+          window.location.href,
+        );
       }
     } catch {
       /* ignore */
     }
     const onPopState = () => {
       try {
-        window.history.pushState({ cmsDisplayKiosk: true, guardToken }, '', window.location.href);
+        window.history.pushState(
+          { cmsDisplayKiosk: true, guardToken },
+          '',
+          window.location.href,
+        );
       } catch {
         /* ignore */
       }
@@ -345,26 +415,28 @@ export function DisplayScreen() {
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
 
-  // Portrait phone: track orientation + best-effort Screen Orientation API lock.
-  // CSS rotate is the reliable path; lock often needs fullscreen / installed PWA.
+  // Keep phone vertical; optional landscape lock only when ?landscape=1.
   useEffect(() => {
     const mq = window.matchMedia('(orientation: portrait)');
     const sync = () => setViewportPortrait(mq.matches);
     sync();
     mq.addEventListener('change', sync);
 
-    const tryLockLandscape = () => {
+    const wantLandscape = searchParams.get('landscape') === '1';
+    const tryLock = () => {
       const orientApi = screen.orientation as ScreenOrientation & {
         lock?: (orientation: string) => Promise<void>;
       };
       if (typeof orientApi?.lock !== 'function') return;
-      void orientApi.lock('landscape').catch(() => {
-        /* ignored — CSS rotate handles portrait phones */
-      });
+      void orientApi
+        .lock(wantLandscape ? 'landscape' : 'portrait')
+        .catch(() => {
+          /* ignored on unsupported browsers */
+        });
     };
-    tryLockLandscape();
+    tryLock();
     const onVis = () => {
-      if (document.visibilityState === 'visible') tryLockLandscape();
+      if (document.visibilityState === 'visible') tryLock();
     };
     document.addEventListener('visibilitychange', onVis);
 
@@ -377,7 +449,7 @@ export function DisplayScreen() {
         /* ignore */
       }
     };
-  }, []);
+  }, [searchParams]);
 
   useEffect(() => {
     return () => {
@@ -389,23 +461,161 @@ export function DisplayScreen() {
 
   // Ops chrome (Log out included) visible ~1 min, then auto-hide. Pause while OTP dialog open.
   useEffect(() => {
-    if (!opsOpen || otpOpen) {
+    if (!opsOpen || logoutConfirmOpen) {
       clearOpsHideTimer();
       return;
     }
     scheduleOpsHide();
     return () => clearOpsHideTimer();
-  }, [opsOpen, otpOpen]);
+  }, [opsOpen, logoutConfirmOpen]);
 
   const playing = data?.currentlyPlaying ?? null;
   const mediaUrl = playing?.mediaUrl ?? null;
   const canShowCreative = isPlayableMediaUrl(mediaUrl) && !mediaError;
 
+  // New queue item / creative → clear sticky errors from a previous demo MP4 fail
+  // (otherwise canShowCreative stays false and Display stays black).
+  useEffect(() => {
+    setMediaError(false);
+    setImageReadyId(null);
+  }, [playing?.id, mediaUrl]);
+
+  useEffect(() => {
+    if (!online) return;
+    void syncPendingPlaybackEvents().then((synced) => {
+      if (synced) void refreshDashboard();
+    });
+  }, [online]);
+
+  useEffect(() => {
+    if (!online || !screenId || !hasSessionCredential(session)) return;
+    let cancelled = false;
+    const sendHeartbeat = async () => {
+      try {
+        await api.playerHeartbeat(session.accessToken, {
+          queueItemId: playing?.id,
+          status: mediaError ? 'error' : playing ? 'playing' : 'idle',
+          playbackError: mediaError ? 'media_playback_error' : undefined,
+        });
+      } catch (error) {
+        if (cancelled) return;
+        if (
+          error instanceof ApiError &&
+          (error.status === 401 || error.status === 403)
+        ) {
+          void endCmsSessionKeepTracking();
+          clearSession();
+          navigate('/', { replace: true });
+        } else {
+          console.warn('Display heartbeat will retry', error);
+        }
+      }
+    };
+    void sendHeartbeat();
+    const timer = window.setInterval(() => void sendHeartbeat(), 20_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [online, screenId, playing?.id, mediaError]);
+
+  async function sendPlaybackEvent(
+    event: ReturnType<typeof pendingPlaybackEvents>[number],
+  ) {
+    if (!hasSessionCredential(session)) return;
+    if (event.type === 'start') {
+      await api.playerStart(
+        session.accessToken,
+        event.queueItemId,
+        event.occurredAt,
+      );
+    } else if (event.type === 'complete') {
+      await api.playerComplete(
+        session.accessToken,
+        event.queueItemId,
+        event.occurredAt,
+      );
+    } else {
+      await api.playerFail(
+        session.accessToken,
+        event.queueItemId,
+        event.reason,
+        event.occurredAt,
+      );
+    }
+  }
+
+  async function syncPendingPlaybackEvents() {
+    if (
+      !online ||
+      !screenId ||
+      !hasSessionCredential(session) ||
+      playbackSyncInFlight.current
+    ) {
+      return false;
+    }
+    playbackSyncInFlight.current = true;
+    try {
+      for (const event of pendingPlaybackEvents(screenId)) {
+        await sendPlaybackEvent(event);
+        removePlaybackEvent(screenId, event);
+      }
+      return true;
+    } catch (error) {
+      if (
+        error instanceof ApiError &&
+        (error.status === 401 || error.status === 403)
+      ) {
+        void endCmsSessionKeepTracking();
+        clearSession();
+        navigate('/', { replace: true });
+      } else {
+        console.warn('Pending display playback event will be retried', error);
+      }
+      return false;
+    } finally {
+      playbackSyncInFlight.current = false;
+    }
+  }
+
+  async function recordPlaybackStart(queueItemId: string) {
+    if (
+      !hasSessionCredential(session) ||
+      startedPlaybackIds.current.has(queueItemId) ||
+      !screenId
+    ) {
+      return;
+    }
+    startedPlaybackIds.current.add(queueItemId);
+    if (startedPlaybackIds.current.size > 64) {
+      const oldest = startedPlaybackIds.current.values().next().value;
+      if (oldest) startedPlaybackIds.current.delete(oldest);
+    }
+    const event = {
+      type: 'start' as const,
+      queueItemId,
+      occurredAt: new Date().toISOString(),
+    };
+    try {
+      queuePlaybackEvent(screenId, event);
+    } catch (error) {
+      console.error('Playback start could not be saved for synchronization', error);
+    }
+    if (online) await syncPendingPlaybackEvents();
+  }
+
+  function advanceOffline(queueItemId: string, occurredAt: string) {
+    if (!screenId || !data) return;
+    applyDashboard(advanceOfflineSnapshot(data, queueItemId, occurredAt));
+    setMediaError(false);
+    setImageReadyId(null);
+  }
+
   async function refreshDashboard() {
-    if (!session?.accessToken) return;
+    if (!hasSessionCredential(session)) return;
     try {
       const dash = await api.dashboard(session.accessToken);
-      setData(dash);
+      applyDashboard(dash);
       setMediaError(false);
       pollBackoff.current = POLL_ONLINE_MS;
     } catch {
@@ -414,27 +624,57 @@ export function DisplayScreen() {
   }
 
   async function advanceComplete(queueItemId: string) {
-    if (!session?.accessToken || advancingRef.current) return;
+    if (
+      !hasSessionCredential(session) ||
+      advancingRef.current ||
+      !screenId
+    ) return;
     advancingRef.current = true;
+    const event = {
+      type: 'complete' as const,
+      queueItemId,
+      occurredAt: new Date().toISOString(),
+    };
     try {
-      await api.playerComplete(session.accessToken, queueItemId);
-      await refreshDashboard();
-    } catch {
-      /* conflict / offline — next poll will resync */
-      await refreshDashboard();
+      queuePlaybackEvent(screenId, event);
+      const synced = await syncPendingPlaybackEvents();
+      if (synced) {
+        await refreshDashboard();
+      } else {
+        advanceOffline(queueItemId, event.occurredAt);
+      }
+    } catch (error) {
+      console.error('Playback completion could not be persisted', error);
+      advanceOffline(queueItemId, event.occurredAt);
     } finally {
       advancingRef.current = false;
     }
   }
 
   async function advanceFail(queueItemId: string, reason: string) {
-    if (!session?.accessToken || advancingRef.current) return;
+    if (
+      !hasSessionCredential(session) ||
+      advancingRef.current ||
+      !screenId
+    ) return;
     advancingRef.current = true;
+    const event = {
+      type: 'fail' as const,
+      queueItemId,
+      reason,
+      occurredAt: new Date().toISOString(),
+    };
     try {
-      await api.playerFail(session.accessToken, queueItemId, reason);
-      await refreshDashboard();
-    } catch {
-      await refreshDashboard();
+      queuePlaybackEvent(screenId, event);
+      const synced = await syncPendingPlaybackEvents();
+      if (synced) {
+        await refreshDashboard();
+      } else {
+        advanceOffline(queueItemId, event.occurredAt);
+      }
+    } catch (error) {
+      console.error('Playback failure could not be persisted', error);
+      advanceOffline(queueItemId, event.occurredAt);
     } finally {
       advancingRef.current = false;
     }
@@ -447,28 +687,40 @@ export function DisplayScreen() {
     }
     const upcoming = data?.upcomingQueue ?? [];
     for (const item of upcoming) {
-      if (isPlayableMediaUrl(item.mediaUrl)) {
+      if (!isCampaignExpired(item) && isPlayableMediaUrl(item.mediaUrl)) {
         void warmCreativeUrl(item.mediaUrl);
       }
     }
   }, [canShowCreative, mediaUrl, data?.upcomingQueue]);
 
+  useEffect(() => {
+    if (!screenId || !data || !online) return;
+    void cacheAssignedVideos(screenId, data).catch((error: unknown) => {
+      console.warn('Assigned media could not be cached for offline playback', error);
+    });
+  }, [screenId, data?.currentlyPlaying?.id, data?.upcomingQueue, online]);
+
   // Dual-slot video: keep showing previous ad until next slot can play.
   useEffect(() => {
     if (!playing?.id || !isPlayableMediaUrl(mediaUrl)) {
       playingIdRef.current = null;
+      setOfflineVideo(null);
       setSlotSrc([null, null]);
       setImageSrc(null);
+      setImageReadyId(null);
       return;
     }
 
     if (!isVideoUrl(mediaUrl)) {
       playingIdRef.current = playing.id;
+      setOfflineVideo(null);
       setImageSrc(mediaUrl);
       setSlotSrc([null, null]);
       return;
     }
 
+    setOfflineVideo(null);
+    setImageReadyId(null);
     setImageSrc(null);
     if (playingIdRef.current === playing.id) return;
 
@@ -555,6 +807,21 @@ export function DisplayScreen() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing?.id, mediaUrl]);
 
+  useEffect(() => {
+    if (
+      !offlineVideo ||
+      offlineVideo.queueItemId !== playing?.id ||
+      !isVideoUrl(mediaUrl ?? '')
+    ) {
+      return;
+    }
+    const video = slotRefs[activeSlotRef.current].current;
+    if (!video) return;
+    video.load();
+    void tryPlay(video);
+  }, [offlineVideo, playing?.id]);
+
+
   // Warm inactive slot with next queued video while current plays.
   useEffect(() => {
     const upcoming = data?.upcomingQueue ?? [];
@@ -593,6 +860,7 @@ export function DisplayScreen() {
     }
     if (!canShowCreative || !mediaUrl || !playing?.id) return;
     if (isVideoUrl(mediaUrl)) return;
+    if (imageReadyId !== playing.id) return;
     const dwellMs = Math.max(
       3_000,
       (playing.durationSec && playing.durationSec > 0
@@ -608,7 +876,13 @@ export function DisplayScreen() {
         imageTimer.current = null;
       }
     };
-  }, [canShowCreative, mediaUrl, playing?.id, playing?.durationSec]);
+  }, [
+    canShowCreative,
+    mediaUrl,
+    playing?.id,
+    playing?.durationSec,
+    imageReadyId,
+  ]);
 
   // Media load/decode error → fail current and fetch next (or black).
   useEffect(() => {
@@ -635,7 +909,7 @@ export function DisplayScreen() {
   /** Brief corner tap (hotzone) also reveals ops — same as long-press unlock. */
   function onCornerBriefTap(clientX: number, clientY: number) {
     if (clientX > OPS_HOTZONE_PX || clientY > OPS_HOTZONE_PX) return;
-    if (opsOpen || otpOpen) return;
+    if (opsOpen || logoutConfirmOpen) return;
     openOpsChrome();
   }
 
@@ -644,10 +918,75 @@ export function DisplayScreen() {
     e.stopPropagation();
   }
 
+  async function handleVideoError(slot: 0 | 1) {
+    if (
+      !playing?.id ||
+      !mediaUrl ||
+      offlineVideo?.queueItemId === playing.id
+    ) {
+      setMediaError(true);
+      return;
+    }
+    try {
+      const localUrl = screenId
+        ? await cachedNativeVideoUrl(screenId, {
+            id: playing.id,
+            mediaUrl,
+          })
+        : null;
+      if (localUrl && activeSlotRef.current === slot) {
+        setOfflineVideo({ queueItemId: playing.id, url: localUrl });
+        setMediaError(false);
+      } else {
+        setMediaError(true);
+      }
+    } catch (error) {
+      console.warn('Cached video could not be opened', error);
+      setMediaError(true);
+    }
+  }
+
   const showVideoFrame = Boolean(
-    canShowCreative && mediaUrl && isVideoUrl(mediaUrl) && (slotSrc[0] || slotSrc[1]),
+    canShowCreative &&
+    mediaUrl &&
+    isVideoUrl(mediaUrl) &&
+    (slotSrc[0] || slotSrc[1]),
   );
   const showImageFrame = Boolean(canShowCreative && imageSrc);
+
+  if (hasCredential && !locationReady) {
+    return (
+      <div className="flex h-dvh w-dvw items-center justify-center bg-black px-6 text-center text-[var(--cms-ink)]">
+        <div className="max-w-md space-y-4">
+          {locationDenied ? (
+            <>
+              <p className="text-lg font-medium">
+                Location access is required to open the Display Screen.
+              </p>
+              <p className="text-sm text-[var(--cms-muted)]">
+                {typeof window !== 'undefined' && !window.isSecureContext
+                  ? 'This page is not a secure context (http://LAN-IP). Chrome blocks GPS here. Open CMS over HTTPS (or http://127.0.0.1 on this device), then Retry.'
+                  : 'Allow location for this site in the browser (lock icon → Permissions), turn on device Location, then Retry.'}
+              </p>
+              <button
+                type="button"
+                className="inline-flex min-h-11 items-center justify-center rounded-xl border border-[var(--cms-border)] px-4 py-3 font-semibold"
+                onClick={() => setLocationAttempt((value) => value + 1)}
+              >
+                Retry
+              </button>
+            </>
+          ) : (
+            <p className="text-sm text-[var(--cms-muted)]">
+              {locationRequesting
+                ? 'Requesting location access…'
+                : 'Checking location access…'}
+            </p>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -713,9 +1052,16 @@ export function DisplayScreen() {
                       ensureInlineMuted(el);
                     }}
                     className={`display-media absolute inset-0 h-full w-full object-contain bg-black ${
-                      activeSlot === slot ? 'z-[1] opacity-100' : 'z-0 opacity-0'
+                      activeSlot === slot
+                        ? 'z-[1] opacity-100'
+                        : 'z-0 opacity-0'
                     }`}
-                    src={slotSrc[slot] ?? undefined}
+                    src={
+                      offlineVideo?.queueItemId === playing?.id &&
+                      activeSlot === slot
+                        ? offlineVideo.url
+                        : (slotSrc[slot] ?? undefined)
+                    }
                     muted
                     playsInline
                     preload="auto"
@@ -727,10 +1073,17 @@ export function DisplayScreen() {
                     onContextMenu={blockSurfaceInteraction}
                     onClick={blockSurfaceInteraction}
                     onLoadedData={() => {
-                      if (activeSlot === slot) void tryPlay(slotRefs[slot].current);
+                      if (activeSlot === slot)
+                        void tryPlay(slotRefs[slot].current);
                     }}
                     onCanPlay={() => {
-                      if (activeSlot === slot) void tryPlay(slotRefs[slot].current);
+                      if (activeSlot === slot)
+                        void tryPlay(slotRefs[slot].current);
+                    }}
+                    onPlaying={() => {
+                      if (activeSlot === slot && playing?.id) {
+                        void recordPlaybackStart(playing.id);
+                      }
                     }}
                     onEnded={() => {
                       if (activeSlot === slot && playing?.id) {
@@ -738,7 +1091,7 @@ export function DisplayScreen() {
                       }
                     }}
                     onError={() => {
-                      if (activeSlot === slot) setMediaError(true);
+                      if (activeSlot === slot) void handleVideoError(slot);
                     }}
                   />
                 ))}
@@ -749,6 +1102,12 @@ export function DisplayScreen() {
                 src={imageSrc!}
                 alt=""
                 draggable={false}
+                onLoad={() => {
+                  if (playing?.id) {
+                    setImageReadyId(playing.id);
+                    void recordPlaybackStart(playing.id);
+                  }
+                }}
                 onContextMenu={blockSurfaceInteraction}
                 onClick={blockSurfaceInteraction}
                 onError={() => setMediaError(true)}
@@ -758,90 +1117,52 @@ export function DisplayScreen() {
         ) : null}
       </div>
 
-      {gpsError ? (
-        <div
-          className="pointer-events-none absolute inset-x-3 bottom-3 z-20 mx-auto max-w-xl rounded-lg border border-amber-400/40 bg-amber-950/90 px-3 py-2 text-center text-xs text-amber-100"
-          role="alert"
-          aria-live="polite"
-        >
-          {gpsError}
-        </div>
-      ) : null}
-
-      {/* Compact Log out — top-right, visible ~1 min after load/unlock */}
+      {/* Compact Log out only — GPS stays silent (notification / native FGS). */}
       {opsOpen ? (
         <div
-          className="pointer-events-none absolute inset-x-0 top-0 z-20 flex justify-end safe-top px-2 py-1.5"
+          className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-end gap-2 safe-top px-2 py-1.5"
           onClick={(e) => e.stopPropagation()}
           onPointerDown={(e) => e.stopPropagation()}
         >
           <button
             type="button"
             className="display-ops-logout pointer-events-auto rounded border border-[var(--cms-border)] bg-black/75 px-2 py-0.5 text-[10px] font-semibold leading-tight tracking-wide backdrop-blur-md"
-            onClick={openLogoutOtp}
+            onClick={openLogoutConfirmation}
           >
             Log out
           </button>
         </div>
       ) : null}
 
-      {/* Logout OTP pad — same demo code as login */}
-      {otpOpen ? (
+      {logoutConfirmOpen ? (
         <div
-          className="display-pin-overlay absolute inset-0 z-30 flex items-center justify-center bg-black/75 p-4"
+          className="absolute inset-0 z-30 flex items-center justify-center bg-black/75 p-4"
           role="dialog"
           aria-modal="true"
-          aria-label="Enter logout OTP"
+          aria-label="Confirm logout"
           onClick={(e) => e.stopPropagation()}
           onPointerDown={(e) => e.stopPropagation()}
         >
-          <div className="display-pin-dialog w-full max-w-[280px] rounded-xl border border-[var(--cms-border)] bg-[var(--cms-bg-elevated)] p-4 shadow-lg">
-            <p className="text-center text-sm font-semibold">Enter OTP to log out</p>
-            <p
-              className="mt-3 flex justify-center gap-2 tracking-[0.35em] text-lg font-semibold"
-              aria-live="polite"
-            >
-              {Array.from({ length: OTP_LEN }).map((_, i) => (
-                <span
-                  key={i}
-                  className="inline-block h-2.5 w-2.5 rounded-full border border-white/40"
-                  style={{
-                    background:
-                      i < otpDigits.length ? 'var(--cms-accent)' : 'transparent',
-                  }}
-                />
-              ))}
+          <div className="w-full max-w-[280px] rounded-xl border border-[var(--cms-border)] bg-[var(--cms-bg-elevated)] p-4 shadow-lg">
+            <p className="text-center text-sm font-semibold">
+              Log out of this vehicle display?
             </p>
-            {otpError ? (
-              <p className="mt-2 text-center text-xs text-[var(--cms-danger)]">{otpError}</p>
-            ) : (
-              <p className="mt-2 text-center text-[10px] text-[var(--cms-muted)]">
-                Demo OTP 123456
-              </p>
-            )}
-            <div className="display-pin-pad mt-3 grid grid-cols-3 gap-2">
-              {['1', '2', '3', '4', '5', '6', '7', '8', '9', '⌫', '0', 'OK'].map((key) => (
-                <button
-                  key={key}
-                  type="button"
-                  className="display-pin-key rounded-lg border border-[var(--cms-border)] bg-black/40 py-2.5 text-sm font-semibold text-white"
-                  onClick={() => {
-                    if (key === '⌫') backspaceOtp();
-                    else if (key === 'OK') submitLogoutOtp();
-                    else appendOtpDigit(key);
-                  }}
-                >
-                  {key}
-                </button>
-              ))}
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                className="flex-1 rounded-lg border border-[var(--cms-border)] py-2 text-xs font-semibold text-[var(--cms-muted)]"
+                onClick={closeLogoutConfirmation}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="flex-1 rounded-lg bg-[var(--cms-accent)] py-2 text-xs font-semibold text-white"
+                onClick={() => void doLogout()}
+              >
+                Log out
+              </button>
             </div>
-            <button
-              type="button"
-              className="mt-3 w-full rounded-lg border border-[var(--cms-border)] py-2 text-xs font-semibold text-[var(--cms-muted)]"
-              onClick={closeLogoutOtp}
-            >
-              Cancel
-            </button>
           </div>
         </div>
       ) : null}

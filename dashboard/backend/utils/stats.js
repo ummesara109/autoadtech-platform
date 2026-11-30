@@ -34,6 +34,7 @@ function clientTotals(userId, campaigns = [], invoices = []) {
     completed,
 
     interrupted: sum(mine, (c) => c.playback?.interrupted),
+    failed: sum(mine, (c) => c.playback?.failed),
 
     completionRate: rate(completed, starts),
 

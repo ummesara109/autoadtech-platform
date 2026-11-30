@@ -6,7 +6,7 @@ import App from './App';
 import { installNativeGpsBridge } from './lib/nativeGpsBridge';
 import './index.css';
 
-// Capacitor Android FGS bridge (no-op UI). Must run before OTP/display GPS start.
+// PWA-only: clears any legacy native GPS bridge; browser watchPosition owns GPS.
 installNativeGpsBridge();
 
 registerSW({

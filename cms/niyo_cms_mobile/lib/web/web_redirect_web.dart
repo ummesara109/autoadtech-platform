@@ -1,0 +1,3 @@
+bool redirectToCmsPwaInWebBrowser() {
+  return false;
+}

@@ -23,8 +23,13 @@ export function AppChrome({ children, title }: Props) {
 
   async function logout() {
     const token = session?.accessToken;
+    // PWA: stop browser GPS, then end CMS OTP session (statuses stay independent in Admin).
+    try {
+      await stopSilentGps(token);
+    } catch {
+      /* ignore */
+    }
     if (hasSessionCredential(session)) {
-      void stopSilentGps(token);
       try {
         await api.logout(token);
       } catch {

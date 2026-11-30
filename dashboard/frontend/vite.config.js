@@ -8,6 +8,7 @@ export default defineConfig({
   base: process.env.VITE_BASE || '/',
   plugins: [react()],
   server: {
+    host: '0.0.0.0',
     port: 5173,
     strictPort: true,
     // When served behind integrated gateway at :4000/app/

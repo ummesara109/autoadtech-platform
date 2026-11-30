@@ -2,7 +2,11 @@ import { useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { BrandMark, Button, StatusPill } from './ui';
 import { useOnline } from '../hooks/useOnline';
-import { clearSession, loadSession } from '../lib/session';
+import {
+  clearSession,
+  hasSessionCredential,
+  loadSession,
+} from '../lib/session';
 import { api } from '../lib/api';
 import { stopSilentGps } from '../lib/silentGps';
 
@@ -19,8 +23,13 @@ export function AppChrome({ children, title }: Props) {
 
   async function logout() {
     const token = session?.accessToken;
-    if (token) {
-      void stopSilentGps(token);
+    // PWA: stop browser GPS, then end CMS OTP session (statuses stay independent in Admin).
+    try {
+      await stopSilentGps(token);
+    } catch {
+      /* ignore */
+    }
+    if (hasSessionCredential(session)) {
       try {
         await api.logout(token);
       } catch {

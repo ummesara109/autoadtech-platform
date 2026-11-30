@@ -26,6 +26,22 @@ function asRecordArray(value: unknown): Record<string, unknown>[] {
   );
 }
 
+function isDevDemoExternalId(externalAdId: string | null | undefined): boolean {
+  return (
+    typeof externalAdId === 'string' && externalAdId.startsWith('dev-demo-')
+  );
+}
+
+function isDevDemoQueueItem(item: {
+  externalAdId?: string | null;
+  title?: string | null;
+  advertiser?: string | null;
+}): boolean {
+  if (isDevDemoExternalId(item.externalAdId)) return true;
+  if (String(item.advertiser || '') === 'NiyoAds Demo') return true;
+  return /^Demo Ad\b/i.test(String(item.title || ''));
+}
+
 @Injectable()
 export class QueueService {
   private readonly logger = new Logger(QueueService.name);
@@ -37,11 +53,26 @@ export class QueueService {
   ) {}
 
   /**
-   * If a screen has no PLAYING or QUEUED item, enqueue the existing demo MP4
-   * rotation (the first item starts immediately). Callers restrict this to
-   * local demo auth or the designated demo-playback vehicles.
+   * Optional local filler when a screen has never received a campaign creative.
+   * Disabled while any uploaded campaign image/video is active or still in its
+   * schedule window — assigned screens must only show that creative.
+   * Set CMS_SEED_DEMO_ADS=true to allow demos on truly empty screens.
    */
   async ensureDevDemoAdsIfEmpty(screenId: string): Promise<boolean> {
+    await this.preferCampaignCreativesOverDemo(screenId);
+
+    if (await this.screenHasCampaignCreativeCommitment(screenId)) {
+      return false;
+    }
+
+    const seedEnabled =
+      String(process.env.CMS_SEED_DEMO_ADS || '')
+        .trim()
+        .toLowerCase() === 'true';
+    if (!seedEnabled) {
+      return false;
+    }
+
     if (this.supabase.isConfigured) {
       const snap = await this.snapshotSupabase(screenId);
       if (snap.currentlyPlaying || (snap.upcomingQueue?.length ?? 0) > 0) {
@@ -64,6 +95,106 @@ export class QueueService {
     );
     await this.enqueue(screenId, ads);
     return true;
+  }
+
+  /**
+   * Uploaded campaign creatives always win over local demo MP4s on a screen.
+   */
+  async preferCampaignCreativesOverDemo(screenId: string): Promise<boolean> {
+    if (this.supabase.isConfigured) {
+      const committed =
+        await this.screenHasCampaignCreativeCommitment(screenId);
+      const snap = await this.snapshotSupabase(screenId);
+      const playingDemo = isDevDemoQueueItem({
+        externalAdId: snap.currentlyPlaying?.externalAdId,
+        title: snap.currentlyPlaying?.title,
+        advertiser: snap.currentlyPlaying?.advertiser,
+      });
+      const queuedCampaign = (snap.upcomingQueue || []).some(
+        (item) => !isDevDemoQueueItem(item) && !!item.mediaUrl,
+      );
+      if (!committed && !playingDemo) return false;
+      if (!playingDemo && !queuedCampaign) return false;
+      await this.cancelDevDemoAdsSupabase(screenId);
+      if (queuedCampaign || !snap.currentlyPlaying || playingDemo) {
+        await this.promoteNextSupabase(screenId);
+      }
+      await this.invalidateDashboard(screenId);
+      return true;
+    }
+
+    const playing = this.memory.playing(screenId);
+    const queued = this.memory.queued(screenId);
+    const playingDemo = isDevDemoQueueItem({
+      externalAdId: playing?.externalAdId,
+      title: playing?.title,
+      advertiser: playing?.advertiser,
+    });
+    const queuedCampaign = queued.some(
+      (item) => !isDevDemoQueueItem(item) && !!item.mediaUrl,
+    );
+    if (!playingDemo || !queuedCampaign) return false;
+    for (const item of this.memory.listByScreen(screenId)) {
+      if (
+        isDevDemoQueueItem(item) &&
+        (item.status === 'PLAYING' || item.status === 'QUEUED')
+      ) {
+        this.memory.setStatus(item.id, 'CANCELLED');
+      }
+    }
+    await this.promoteNextLocked(screenId);
+    await this.invalidateDashboard(screenId);
+    return true;
+  }
+
+  /** True when this screen has an uploaded campaign creative active or still scheduled. */
+  private async screenHasCampaignCreativeCommitment(
+    screenId: string,
+  ): Promise<boolean> {
+    if (!this.supabase.isConfigured) {
+      return this.memory.listByScreen(screenId).some(
+        (item) =>
+          !isDevDemoQueueItem(item) &&
+          !!item.mediaUrl &&
+          (item.status === 'PLAYING' ||
+            item.status === 'QUEUED' ||
+            (!!item.expiresAt && Date.parse(item.expiresAt) > Date.now())),
+      );
+    }
+    const { data, error } = await this.supabase.client
+      .from('cms_ad_queue')
+      .select('external_ad_id, status, expires_at, title, advertiser, media_url')
+      .eq('screen_id', screenId)
+      .order('created_at', { ascending: false })
+      .limit(40);
+    if (error) {
+      this.logger.warn(
+        `campaign commitment lookup failed for ${screenId}: ${error.message}`,
+      );
+      return false;
+    }
+    const now = Date.now();
+    return (data || []).some((row) => {
+      if (
+        isDevDemoQueueItem({
+          externalAdId: row.external_ad_id as string | null,
+          title: row.title as string | null,
+          advertiser: row.advertiser as string | null,
+        })
+      ) {
+        return false;
+      }
+      const media = String(row.media_url || '').trim();
+      const external = String(row.external_ad_id || '').trim();
+      if (!media && !external) return false;
+      if (external.startsWith('dev-demo-')) return false;
+      const status = String(row.status || '').toUpperCase();
+      if (status === 'PLAYING' || status === 'QUEUED') return true;
+      if (row.expires_at && Date.parse(String(row.expires_at)) > now) {
+        return true;
+      }
+      return false;
+    });
   }
 
   /** Drop cached dashboard payload after queue mutations (avoid stale empty history). */
@@ -133,8 +264,22 @@ export class QueueService {
                 ads.some((ad) => ad.externalAdId === item.externalAdId) &&
                 !createdIds.has(item.externalAdId),
             );
-          // Never interrupt PLAYING — only start if idle
-          if (!playingBefore) {
+          const insertedRealCampaign = uniqueAds.some(
+            (ad) =>
+              !!ad.externalAdId && !isDevDemoExternalId(ad.externalAdId),
+          );
+          if (insertedRealCampaign) {
+            for (const item of this.memory.listByScreen(screenId)) {
+              if (
+                isDevDemoExternalId(item.externalAdId) &&
+                (item.status === 'PLAYING' || item.status === 'QUEUED')
+              ) {
+                this.memory.setStatus(item.id, 'CANCELLED');
+              }
+            }
+            await this.promoteNextLocked(screenId);
+          } else if (!playingBefore) {
+            // Never interrupt real PLAYING — only start if idle
             await this.promoteNextLocked(screenId);
           }
           return {
@@ -595,7 +740,16 @@ export class QueueService {
       throw new BadRequestException(`Enqueue failed: ${error.message}`);
     }
 
-    if (!hadPlaying) {
+    // Real campaign creatives must not sit forever behind local demo MP4s.
+    const insertedRealCampaign = asRecordArray(inserted).some(
+      (row) =>
+        typeof row.external_ad_id === 'string' &&
+        !String(row.external_ad_id).startsWith('dev-demo-'),
+    );
+    if (insertedRealCampaign) {
+      await this.cancelDevDemoAdsSupabase(screenId);
+      await this.promoteNextSupabase(screenId);
+    } else if (!hadPlaying) {
       await this.promoteNextSupabase(screenId);
     }
 
@@ -606,6 +760,49 @@ export class QueueService {
       queued: snap.upcomingQueue,
       interruptedPlaying: false,
     };
+  }
+
+  /** Cancel local seed demos so approved campaign creatives can become PLAYING. */
+  private async cancelDevDemoAdsSupabase(screenId: string) {
+    const client = this.supabase.client;
+    const schema = await this.queueSchema();
+    const playingStatus = statusValue(schema, 'playing');
+    const queuedStatus = statusValue(schema, 'queued');
+    const cancelledStatus = statusValue(schema, 'cancelled');
+    const demoIds = DEV_DEMO_ADS.map((ad) => ad.externalAdId);
+    const active = [playingStatus, queuedStatus];
+    // Older demo rows sometimes lack external_ad_id — cancel by id, title, or advertiser.
+    const updates = await Promise.all([
+      client
+        .from('cms_ad_queue')
+        .update({ status: cancelledStatus })
+        .eq('screen_id', screenId)
+        .in('external_ad_id', demoIds)
+        .in('status', active),
+      client
+        .from('cms_ad_queue')
+        .update({ status: cancelledStatus })
+        .eq('screen_id', screenId)
+        .eq('advertiser', 'NiyoAds Demo')
+        .in('status', active),
+      client
+        .from('cms_ad_queue')
+        .update({ status: cancelledStatus })
+        .eq('screen_id', screenId)
+        .ilike('title', 'Demo Ad%')
+        .in('status', active),
+    ]);
+    const error = updates.map((r) => r.error).find(Boolean);
+    if (error) {
+      this.logger.warn(
+        `Could not clear demo ads for screen ${screenId}: ${error.message}`,
+      );
+    } else {
+      this.logger.log(
+        `Cleared local demo ads on screen ${screenId} for campaign enqueue`,
+      );
+      await this.invalidateDashboard(screenId);
+    }
   }
 
   private async promoteNextSupabase(screenId: string) {
@@ -771,6 +968,7 @@ export class QueueService {
         position: row.position,
         status: row.status,
         mediaUrl: inferMediaUrl(row),
+        externalAdId: row.external_ad_id ?? null,
         expiresAt: row.expires_at ?? null,
       })),
       playbackHistory: (history ?? []).map((row) => ({

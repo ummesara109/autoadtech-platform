@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useRef, useState, type SyntheticEvent } from 'react';
-import { Capacitor } from '@capacitor/core';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError, api, type DashboardResponse } from '../lib/api';
 import {
@@ -8,10 +7,9 @@ import {
   loadSession,
 } from '../lib/session';
 import {
-  getSilentGpsState,
+  endCmsSessionKeepTracking,
   startSilentGps,
   stopSilentGps,
-  type SilentGpsState,
 } from '../lib/silentGps';
 import {
   advanceOfflineSnapshot,
@@ -82,6 +80,21 @@ function requestDisplayFullscreen(el: HTMLElement | null) {
  */
 async function warmCreativeUrl(url: string) {
   if (!url || isVideoUrl(url)) return;
+  // Cross-origin campaign creatives (Supabase) — warm via plain fetch only.
+  // Do not Cache API them; SW/cache mismatches cause black Display frames.
+  try {
+    if (/^https?:\/\//i.test(url) && typeof window !== 'undefined') {
+      const absolute = new URL(url, window.location.href);
+      if (absolute.origin !== window.location.origin) {
+        void fetch(url, { mode: 'no-cors', credentials: 'omit' }).catch(
+          () => undefined,
+        );
+        return;
+      }
+    }
+  } catch {
+    return;
+  }
   if (typeof caches === 'undefined') return;
   try {
     const cache = await caches.open(MEDIA_CACHE);
@@ -120,12 +133,10 @@ async function tryPlay(el: HTMLVideoElement | null) {
 }
 
 /**
- * Full-viewport landscape ad player (always horizontal — no H/V toggle).
- * Portrait phones: CSS-rotate stage 90° (+ best-effort orientation.lock) so playback
- * looks like landscape fullscreen; object-fit: contain (whole creative, no cover crop).
- * Log out visible ~1 min after load; then long-press / brief corner tap / ?ops=1.
- * The display can be exited from its hidden operator controls. Dual video slots
- * keep ad playback seamless; the ad stage blocks passenger touch input.
+ * Full-viewport ad player. Phone installs stay portrait (vertical).
+ * Pass ?landscape=1 to restore the old portrait→landscape CSS rotate for
+ * vehicle landscape tablets. Dual video slots keep ad playback seamless;
+ * the ad stage blocks passenger touch input.
  */
 export function DisplayScreen() {
   const navigate = useNavigate();
@@ -180,12 +191,11 @@ export function DisplayScreen() {
   const [locationDenied, setLocationDenied] = useState(false);
   const [locationRequesting, setLocationRequesting] = useState(false);
   const [locationAttempt, setLocationAttempt] = useState(0);
-  const [gpsState, setGpsState] = useState<SilentGpsState>(() =>
-    getSilentGpsState(),
-  );
   const hasCredential = hasSessionCredential(session);
 
-  const rotateStage = viewportPortrait && searchParams.get('noRotate') !== '1';
+  // Default: keep phone vertical. Opt into landscape rotate with ?landscape=1
+  const rotateStage =
+    viewportPortrait && searchParams.get('landscape') === '1';
 
   function applyDashboard(dash: DashboardResponse) {
     if (screenId && dash.screen.id === screenId) {
@@ -237,9 +247,9 @@ export function DisplayScreen() {
     const token = session?.accessToken;
     setLocationRequesting(true);
     setLocationDenied(false);
-    if (Capacitor.isNativePlatform()) {
-      setLocationReady(true);
-      void startSilentGps(token);
+    // PWA / Chrome: geolocation requires a secure context (HTTPS or localhost).
+    if (typeof window !== 'undefined' && !window.isSecureContext) {
+      setLocationDenied(true);
       setLocationRequesting(false);
       return;
     }
@@ -265,6 +275,7 @@ export function DisplayScreen() {
       ) {
         setLocationDenied(true);
       } else {
+        // Timeout / temporary unavailable — still start watch; Admin may go Live shortly.
         setLocationReady(true);
         void startSilentGps(token);
       }
@@ -275,13 +286,16 @@ export function DisplayScreen() {
 
   async function doLogout() {
     const token = session?.accessToken;
-    // Stop silent GPS before clearing session (token still needed for /location/stop).
-    void stopSilentGps(token);
     setLogoutConfirmOpen(false);
-    // Leave the display immediately — don't block on network logout.
+    // PWA: stop browser GPS before clearing session (OTP Bearer required for /location/stop).
+    try {
+      await stopSilentGps(token);
+    } catch {
+      /* ignore */
+    }
     clearSession();
     navigate('/', { replace: true });
-    if (hasSessionCredential(session)) {
+    if (token) {
       try {
         await api.logout(token);
       } catch {
@@ -297,19 +311,6 @@ export function DisplayScreen() {
     }
     void requestLocationAccess();
   }, [hasCredential, locationAttempt, navigate, requestLocationAccess]);
-
-  useEffect(() => {
-    if (!hasCredential) return;
-    const onGps = (event: Event) => {
-      const detail = (event as CustomEvent<SilentGpsState>).detail;
-      if (detail) setGpsState(detail);
-      else setGpsState(getSilentGpsState());
-    };
-    window.addEventListener('niyoads:gps-status', onGps as EventListener);
-    setGpsState(getSilentGpsState());
-    return () =>
-      window.removeEventListener('niyoads:gps-status', onGps as EventListener);
-  }, [hasCredential]);
 
   useEffect(() => {
     if (!hasCredential || !locationReady) {
@@ -334,7 +335,7 @@ export function DisplayScreen() {
             err instanceof ApiError &&
             (err.status === 401 || err.status === 403)
           ) {
-            void stopSilentGps(session?.accessToken);
+            void endCmsSessionKeepTracking();
             clearSession();
             navigate('/', { replace: true });
             return;
@@ -414,26 +415,28 @@ export function DisplayScreen() {
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
 
-  // Portrait phone: track orientation + best-effort Screen Orientation API lock.
-  // CSS rotate is the reliable path; lock often needs fullscreen / installed PWA.
+  // Keep phone vertical; optional landscape lock only when ?landscape=1.
   useEffect(() => {
     const mq = window.matchMedia('(orientation: portrait)');
     const sync = () => setViewportPortrait(mq.matches);
     sync();
     mq.addEventListener('change', sync);
 
-    const tryLockLandscape = () => {
+    const wantLandscape = searchParams.get('landscape') === '1';
+    const tryLock = () => {
       const orientApi = screen.orientation as ScreenOrientation & {
         lock?: (orientation: string) => Promise<void>;
       };
       if (typeof orientApi?.lock !== 'function') return;
-      void orientApi.lock('landscape').catch(() => {
-        /* ignored — CSS rotate handles portrait phones */
-      });
+      void orientApi
+        .lock(wantLandscape ? 'landscape' : 'portrait')
+        .catch(() => {
+          /* ignored on unsupported browsers */
+        });
     };
-    tryLockLandscape();
+    tryLock();
     const onVis = () => {
-      if (document.visibilityState === 'visible') tryLockLandscape();
+      if (document.visibilityState === 'visible') tryLock();
     };
     document.addEventListener('visibilitychange', onVis);
 
@@ -446,7 +449,7 @@ export function DisplayScreen() {
         /* ignore */
       }
     };
-  }, []);
+  }, [searchParams]);
 
   useEffect(() => {
     return () => {
@@ -469,6 +472,13 @@ export function DisplayScreen() {
   const playing = data?.currentlyPlaying ?? null;
   const mediaUrl = playing?.mediaUrl ?? null;
   const canShowCreative = isPlayableMediaUrl(mediaUrl) && !mediaError;
+
+  // New queue item / creative → clear sticky errors from a previous demo MP4 fail
+  // (otherwise canShowCreative stays false and Display stays black).
+  useEffect(() => {
+    setMediaError(false);
+    setImageReadyId(null);
+  }, [playing?.id, mediaUrl]);
 
   useEffect(() => {
     if (!online) return;
@@ -493,7 +503,7 @@ export function DisplayScreen() {
           error instanceof ApiError &&
           (error.status === 401 || error.status === 403)
         ) {
-          void stopSilentGps(session.accessToken);
+          void endCmsSessionKeepTracking();
           clearSession();
           navigate('/', { replace: true });
         } else {
@@ -556,7 +566,7 @@ export function DisplayScreen() {
         error instanceof ApiError &&
         (error.status === 401 || error.status === 403)
       ) {
-        void stopSilentGps(session.accessToken);
+        void endCmsSessionKeepTracking();
         clearSession();
         navigate('/', { replace: true });
       } else {
@@ -944,25 +954,6 @@ export function DisplayScreen() {
   );
   const showImageFrame = Boolean(canShowCreative && imageSrc);
 
-  const gpsLiveLabel = (() => {
-    if (gpsState.status === 'active' || gpsState.status === 'pending') {
-      if (gpsState.lastPostedAt) {
-        const ageSec = Math.max(
-          0,
-          Math.round((Date.now() - gpsState.lastPostedAt) / 1000),
-        );
-        return `Live tracking • ${ageSec}s ago`;
-      }
-      return 'Live tracking • active';
-    }
-    if (gpsState.status === 'sending' || gpsState.status === 'requesting') {
-      return 'Live tracking • updating…';
-    }
-    if (gpsState.status === 'waiting') return 'Live tracking • waiting for GPS';
-    if (gpsState.status === 'error') return 'Live tracking • issue';
-    return null;
-  })();
-
   if (hasCredential && !locationReady) {
     return (
       <div className="flex h-dvh w-dvw items-center justify-center bg-black px-6 text-center text-[var(--cms-ink)]">
@@ -973,7 +964,9 @@ export function DisplayScreen() {
                 Location access is required to open the Display Screen.
               </p>
               <p className="text-sm text-[var(--cms-muted)]">
-                Please allow location access and try again.
+                {typeof window !== 'undefined' && !window.isSecureContext
+                  ? 'This page is not a secure context (http://LAN-IP). Chrome blocks GPS here. Open CMS over HTTPS (or http://127.0.0.1 on this device), then Retry.'
+                  : 'Allow location for this site in the browser (lock icon → Permissions), turn on device Location, then Retry.'}
               </p>
               <button
                 type="button"
@@ -1124,18 +1117,13 @@ export function DisplayScreen() {
         ) : null}
       </div>
 
-      {/* Compact Log out — top-right, visible ~1 min after load/unlock */}
+      {/* Compact Log out only — GPS stays silent (notification / native FGS). */}
       {opsOpen ? (
         <div
           className="pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-end gap-2 safe-top px-2 py-1.5"
           onClick={(e) => e.stopPropagation()}
           onPointerDown={(e) => e.stopPropagation()}
         >
-          {gpsLiveLabel ? (
-            <div className="pointer-events-none rounded border border-[var(--cms-border)] bg-black/75 px-2 py-0.5 text-[10px] font-medium leading-tight tracking-wide text-[var(--cms-muted)] backdrop-blur-md">
-              {gpsLiveLabel}
-            </div>
-          ) : null}
           <button
             type="button"
             className="display-ops-logout pointer-events-auto rounded border border-[var(--cms-border)] bg-black/75 px-2 py-0.5 text-[10px] font-semibold leading-tight tracking-wide backdrop-blur-md"

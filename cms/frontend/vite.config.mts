@@ -85,15 +85,29 @@ export default defineConfig({
             handler: 'NetworkOnly',
           },
           {
-            // Creative images (and app icons) — never invent URLs; only cache what the queue assigns
+            /*
+              Campaign creatives live on Supabase (cross-origin). CacheFirst + SW
+              often breaks those images → Display stays black after media_playback_error.
+              Always network-fetch absolute http(s) creatives (image or video).
+            */
+            urlPattern: ({ url }) =>
+              url.pathname.includes('/campaign-creatives/') ||
+              url.pathname.includes('/storage/v1/object/') ||
+              (/\.(jpe?g|png|gif|webp)(\?|$)/i.test(url.pathname) &&
+                url.hostname.includes('supabase')),
+            handler: 'NetworkOnly',
+          },
+          {
+            // Same-origin icons / local images only
             urlPattern: ({ request, url }) =>
               (request.destination === 'image' ||
                 url.pathname.startsWith('/icons/')) &&
+              !url.pathname.includes('/campaign-creatives/') &&
+              !url.pathname.includes('/storage/v1/object/') &&
               !/\.(mp4|webm|ogg|m4v)(\?|$)/i.test(url.pathname),
             handler: 'CacheFirst',
             options: {
-              // v2: old cms-ad-media-v1 may hold broken full-body video responses
-              cacheName: 'cms-ad-media-images-v2',
+              cacheName: 'cms-ad-media-images-v3',
               expiration: {
                 maxEntries: 48,
                 maxAgeSeconds: 60 * 60 * 24 * 7,
@@ -105,25 +119,26 @@ export default defineConfig({
           { url: '/offline.html', revision: 'auto-cms-offline-1' },
         ],
       },
-      // Required for Chrome Install while using `npm run dev` / tunnel HTTPS
-      // (without this, /manifest.webmanifest and /sw.js SPA-fallback to HTML)
+      // Dev SW on LAN phones often white-screens the Vite app (cached shell / module miss).
+      // Keep PWA for production builds; disable service worker during `npm run dev`.
       devOptions: {
-        enabled: true,
-        type: 'module',
-        navigateFallback: 'index.html',
+        enabled: false,
       },
-      injectRegister: 'auto',
+      injectRegister: false,
     }),
   ],
   server: {
     host: '0.0.0.0',
-    // Default 4173; override with --port / VITE_PORT (e.g. 3002) for tunnels
+    // Default 4173; override with --port / VITE_PORT (e.g. 3002) for tunnels.
+    // Keep 4173 stable for phone LAN + Windows firewall rule "NiyoAds CMS Vite 4173".
     port: Number(process.env.VITE_PORT) || 4173,
-    strictPort: false,
+    strictPort: true,
     // Allow Cloudflare quick tunnels / localtunnel / ngrok hostnames for phone HTTPS install
     allowedHosts: true,
     hmr: {
-      // Use the page URL port (works for 4173, 3002, or HTTPS tunnel)
+      // Phone/LAN: force HMR websocket to the Wi‑Fi IP (not localhost).
+      host: process.env.VITE_HMR_HOST || '10.43.194.148',
+      clientPort: Number(process.env.VITE_PORT) || 4173,
     },
     proxy: {
       '/api': {

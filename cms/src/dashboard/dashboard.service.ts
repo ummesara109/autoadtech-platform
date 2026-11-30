@@ -50,8 +50,10 @@ export class DashboardService {
       throw new ForbiddenException('Screen does not belong to session vehicle');
     }
 
-    // Local / CMS_DEV_AUTH and designated demo vehicles: refill empty queue so
-    // demo screens keep playing demo ads. No-op when PLAYING or QUEUED exist.
+    // Always prefer uploaded campaign creatives over local demo MP4s.
+    await this.queue.preferCampaignCreativesOverDemo(screen.id);
+
+    // Demo filler only when CMS_SEED_DEMO_ADS=true and no campaign commitment.
     const seeded =
       this.auth.devAuthEnabled ||
       this.auth.isDesignatedDemoPlaybackVehicle(vehicle.autoNumber)

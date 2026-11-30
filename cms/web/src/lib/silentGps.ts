@@ -1,23 +1,52 @@
 /**
- * Silent LIVE GPS pipeline for CMS Display — continuous stream, no map/UI.
- * Foreground (browser): watchPosition plus periodic fresh position requests.
- * Android Capacitor: NiyoAdsSilentGps FGS + persistent notification.
- * Background/locked tracking is only claimed when verified on a real Android device.
+ * Silent LIVE GPS for CMS Display PWA — browser Geolocation only.
  *
- * Interval: VITE_GPS_POST_INTERVAL_MS (default 15000). Auto-send; not manual pins.
- * On network failure: keep latest fix and retry (reconnect) without interrupting ads.
+ * Uses navigator.geolocation.watchPosition + periodic getCurrentPosition while
+ * the CMS tab/PWA is open and the operator has an authorised OTP session.
+ * Posts to Nest POST /api/location with the OTP Bearer (never stores trk.* in JS).
+ *
+ * Product mode is PWA-only: Capacitor / Kotlin FGS / APK tracking is disabled.
+ * Nest tracking-credential APIs remain available server-side but are not used by
+ * this client (credentials must not be exposed in frontend code).
+ *
+ * Limits (do not claim otherwise):
+ * - Works: tab/PWA open + location permission + network (or offline queue flush).
+ * - Restricted: browser closed, OS kills the tab, iOS/Android suspending background
+ *   tabs — GPS stops; Admin shows Stale then Offline from freshness thresholds.
  */
 
-import { Capacitor } from '@capacitor/core';
 import { ApiError, api } from './api';
-import { loadSession } from './session';
+import { hasSessionCredential, loadSession } from './session';
 
 /** Steady cadence when stationary. Movement posts sooner (see MOVE_MIN_INTERVAL_MS). */
-const DEFAULT_POST_INTERVAL_MS = 10_000;
-/** CP-56: min gap between posts when the phone has moved enough to update Admin Live. */
-const MOVE_MIN_INTERVAL_MS = 2_000;
-/** ~15 m — post immediately (subject to MOVE_MIN_INTERVAL_MS) so the map marker tracks. */
-const MOVE_METERS = 15;
+const DEFAULT_POST_INTERVAL_MS = 5_000;
+/** Min gap between posts when the device has moved enough to update Admin Live. */
+const MOVE_MIN_INTERVAL_MS = 1_500;
+/** ~5 m — post sooner so Admin marker updates on walking / slow vehicle movement. */
+const MOVE_METERS = 5;
+
+/**
+ * Force browser PWA GPS. Stage 2 native FGS is intentionally unused.
+ * Set VITE_ENABLE_NATIVE_GPS=true only for legacy APK experiments.
+ */
+function pwaGpsOnly(): boolean {
+  const raw = String(
+    (import.meta as ImportMeta & { env: Record<string, string> }).env
+      ?.VITE_ENABLE_NATIVE_GPS ?? '',
+  )
+    .trim()
+    .toLowerCase();
+  return !(raw === '1' || raw === 'true' || raw === 'yes');
+}
+
+export type SilentGpsStatus =
+  | 'idle'
+  | 'requesting'
+  | 'waiting'
+  | 'sending'
+  | 'pending'
+  | 'active'
+  | 'error';
 
 function postIntervalMs(): number {
   const raw = Number(
@@ -55,22 +84,21 @@ function haversineM(
 
 const DEVICE_KEY = 'cms.deviceId.v1';
 
-type NativeGpsBridge = {
-  start?: (opts: {
-    accessToken: string;
-    intervalMs?: number;
-    deviceId?: string;
-  }) => Promise<void> | void;
-  stop?: () => Promise<void> | void;
+type QueuedFix = {
+  lat: number;
+  lng: number;
+  accuracy?: number;
+  speedKmh?: number;
+  headingDeg?: number;
+  recordedAt: string;
+  deviceId: string;
+  trackingSessionId: string;
+  locationSource: string;
 };
 
-declare global {
-  interface Window {
-    /** Optional Capacitor/native companion bridge */
-    NiyoAdsGps?: NativeGpsBridge;
-    Capacitor?: { isNativePlatform?: () => boolean };
-  }
-}
+const OFFLINE_QUEUE_KEY = 'cms.gps.offline.v1';
+const SESSION_KEY = 'cms.gps.session.v1';
+const MAX_OFFLINE = 500;
 
 let watchId: number | null = null;
 let positionPollId: number | null = null;
@@ -83,12 +111,108 @@ let streamSeq = 0;
 let lastPostedLat: number | null = null;
 let lastPostedLng: number | null = null;
 let gpsError: string | null = null;
+let gpsStatus: SilentGpsStatus = 'idle';
+let trackingSessionId: string | null = null;
+let visibilityBound = false;
+let onlineBound = false;
+let activeAccessToken: string | undefined;
 
-function setGpsError(message: string | null) {
+function ensureTrackingSessionId(): string {
+  if (trackingSessionId) return trackingSessionId;
+  try {
+    const existing = localStorage.getItem(SESSION_KEY);
+    if (existing) {
+      trackingSessionId = existing;
+      return existing;
+    }
+  } catch {
+    /* ignore */
+  }
+  const id =
+    typeof crypto !== 'undefined' && 'randomUUID' in crypto
+      ? crypto.randomUUID()
+      : `sess-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  trackingSessionId = id;
+  try {
+    localStorage.setItem(SESSION_KEY, id);
+  } catch {
+    /* ignore */
+  }
+  return id;
+}
+
+function clearTrackingSessionId() {
+  trackingSessionId = null;
+  try {
+    localStorage.removeItem(SESSION_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function readOfflineQueue(): QueuedFix[] {
+  try {
+    const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as QueuedFix[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function writeOfflineQueue(items: QueuedFix[]) {
+  try {
+    localStorage.setItem(
+      OFFLINE_QUEUE_KEY,
+      JSON.stringify(items.slice(-MAX_OFFLINE)),
+    );
+  } catch {
+    /* ignore quota */
+  }
+}
+
+function enqueueOffline(fix: QueuedFix) {
+  const q = readOfflineQueue();
+  const key = `${fix.recordedAt}|${fix.lat}|${fix.lng}`;
+  if (q.some((x) => `${x.recordedAt}|${x.lat}|${x.lng}` === key)) return;
+  q.push(fix);
+  writeOfflineQueue(q);
+}
+
+async function flushOfflineQueue(token?: string) {
+  const session = loadSession();
+  if (!hasSessionCredential(session)) return;
+  const t = session?.accessToken ?? token;
+  if (!t) return;
+  const q = readOfflineQueue();
+  if (!q.length) return;
+  let i = 0;
+  for (; i < q.length; i++) {
+    try {
+      await api.postLocation(t, q[i]);
+    } catch {
+      writeOfflineQueue(q.slice(i));
+      return;
+    }
+  }
+  writeOfflineQueue([]);
+}
+
+export type SilentGpsState = {
+  status: SilentGpsStatus;
+  error: string | null;
+  lastPostedAt: number | null;
+};
+
+function setGpsStatus(status: SilentGpsStatus, message: string | null = null) {
+  gpsStatus = status;
   gpsError = message;
   if (typeof window !== 'undefined') {
     window.dispatchEvent(
-      new CustomEvent('niyoads:gps-status', { detail: { error: message } }),
+      new CustomEvent('niyoads:gps-status', {
+        detail: { status, error: message, lastPostedAt: lastPostAt || null },
+      }),
     );
   }
 }
@@ -109,21 +233,7 @@ function deviceId(): string {
   }
 }
 
-function nativeBridge(): NativeGpsBridge | null {
-  if (typeof window === 'undefined') return null;
-  if (window.NiyoAdsGps) return window.NiyoAdsGps;
-  return null;
-}
-
-function isNativeApp(): boolean {
-  try {
-    return Capacitor.isNativePlatform();
-  } catch {
-    return window.Capacitor?.isNativePlatform?.() === true;
-  }
-}
-
-async function postFix(pos: GeolocationPosition, token: string) {
+async function postFix(pos: GeolocationPosition, token?: string) {
   const interval = postIntervalMs();
   const now = Date.now();
   const lat = pos.coords.latitude;
@@ -143,46 +253,74 @@ async function postFix(pos: GeolocationPosition, token: string) {
 
   pending = null;
   streamSeq += 1;
+  setGpsStatus('sending');
+  const speedMs =
+    typeof pos.coords.speed === 'number' &&
+    Number.isFinite(pos.coords.speed) &&
+    pos.coords.speed >= 0
+      ? pos.coords.speed
+      : null;
+  const heading =
+    typeof pos.coords.heading === 'number' &&
+    Number.isFinite(pos.coords.heading) &&
+    pos.coords.heading >= 0
+      ? pos.coords.heading
+      : null;
+  const recordedAt =
+    typeof pos.timestamp === 'number' && Number.isFinite(pos.timestamp)
+      ? new Date(pos.timestamp).toISOString()
+      : new Date().toISOString();
+  const payload: QueuedFix = {
+    lat,
+    lng,
+    accuracy:
+      typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : undefined,
+    speedKmh:
+      speedMs != null ? Math.round(speedMs * 3.6 * 10) / 10 : undefined,
+    headingDeg: heading != null ? Math.round(heading * 10) / 10 : undefined,
+    recordedAt,
+    deviceId: deviceId(),
+    trackingSessionId: ensureTrackingSessionId(),
+    locationSource: 'browser',
+  };
   try {
-    // Prefer server-received ordering on Admin: send phone time but Nest also sets lastUpdated.
-    const result = await api.postLocation(token, {
-      lat,
-      lng,
-      accuracy:
-        typeof pos.coords.accuracy === 'number' ? pos.coords.accuracy : undefined,
-      recordedAt: new Date().toISOString(),
-      deviceId: deviceId(),
-    });
-    if (result.adminForwarded === false) {
-      setGpsError(
-        'GPS reached CMS; forwarding to Admin is pending. CMS will retry automatically.',
-      );
-    } else {
-      setGpsError(null);
-    }
+    const result = await api.postLocation(token, payload);
     lastPostAt = Date.now();
     lastPostedLat = lat;
     lastPostedLng = lng;
+    void flushOfflineQueue(token);
+    if (result.adminForwarded === false) {
+      setGpsStatus(
+        'pending',
+        'GPS reached CMS; forwarding to Admin is pending. CMS will retry automatically.',
+      );
+    } else {
+      setGpsStatus('active');
+    }
   } catch (err) {
     pending = pos;
+    enqueueOffline(payload);
     const detail =
       err instanceof ApiError
         ? `CMS GPS update failed (${err.status}): ${err.message}`
         : 'CMS GPS update failed because the network is unavailable';
-    setGpsError(`${detail}. Retrying when the connection is available.`);
+    setGpsStatus(
+      'error',
+      `${detail}. Buffered locally; retrying when the connection is available.`,
+    );
     scheduleFlush(token, MOVE_MIN_INTERVAL_MS);
   }
 }
 
-function scheduleFlush(token: string, waitMs?: number) {
+function scheduleFlush(token?: string, waitMs?: number) {
   if (flushTimer != null) return;
   const wait = waitMs ?? postIntervalMs();
   flushTimer = window.setTimeout(() => {
     flushTimer = undefined;
     if (!running || !pending) return;
     const session = loadSession();
+    if (!hasSessionCredential(session)) return;
     const t = session?.accessToken ?? token;
-    if (!t) return;
     void postFix(pending, t);
   }, wait);
 }
@@ -202,22 +340,27 @@ function stopBrowserWatch() {
 function handleBrowserPositionError(error: GeolocationPositionError) {
   if (!running) return;
   if (error.code === error.PERMISSION_DENIED) {
-    setGpsError(
-      'Location permission was denied. Allow location access for this site in Android settings, then reopen CMS.',
+    setGpsStatus(
+      'error',
+      'Location permission was denied. Allow location for this site, then reopen CMS.',
     );
     stopBrowserWatch();
     running = false;
     return;
   }
-  setGpsError(
+  setGpsStatus(
+    'waiting',
     error.code === error.POSITION_UNAVAILABLE
-      ? 'Phone location is unavailable. Check that Android location services are enabled.'
+      ? 'Phone location is unavailable. Check that location services are enabled.'
       : 'Phone location timed out. Waiting for a fresh GPS fix.',
   );
 }
 
-function requestCurrentPosition(token: string) {
+function requestCurrentPosition(token?: string) {
   if (!running || positionRequestInFlight) return;
+  if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+    return;
+  }
   positionRequestInFlight = true;
   navigator.geolocation.getCurrentPosition(
     (pos) => {
@@ -232,7 +375,7 @@ function requestCurrentPosition(token: string) {
   );
 }
 
-function startBrowserWatch(token: string) {
+function startBrowserWatch(token?: string) {
   if (!('geolocation' in navigator)) return;
   if (watchId == null) {
     watchId = navigator.geolocation.watchPosition(
@@ -247,63 +390,114 @@ function startBrowserWatch(token: string) {
   if (positionPollId == null) {
     requestCurrentPosition(token);
     positionPollId = window.setInterval(
-      () => requestCurrentPosition(token),
+      () => requestCurrentPosition(token ?? activeAccessToken),
       postIntervalMs(),
     );
   }
 }
 
+function onVisibilityChange() {
+  if (!running) return;
+  if (document.visibilityState === 'visible') {
+    const session = loadSession();
+    if (!hasSessionCredential(session)) return;
+    startBrowserWatch(session?.accessToken ?? activeAccessToken);
+    void flushOfflineQueue(session?.accessToken ?? activeAccessToken);
+    setGpsStatus(
+      gpsStatus === 'error' ? 'waiting' : gpsStatus === 'idle' ? 'waiting' : gpsStatus,
+      gpsStatus === 'error' ? null : gpsError,
+    );
+  }
+  // When hidden: leave watch running if the browser allows; OS may still suspend it.
+}
+
+function onOnline() {
+  if (!running) return;
+  const session = loadSession();
+  if (!hasSessionCredential(session)) return;
+  void flushOfflineQueue(session?.accessToken ?? activeAccessToken);
+}
+
+function bindLifecycleListeners() {
+  if (typeof window === 'undefined') return;
+  if (!visibilityBound) {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    visibilityBound = true;
+  }
+  if (!onlineBound) {
+    window.addEventListener('online', onOnline);
+    onlineBound = true;
+  }
+}
+
 /**
  * Start continuous silent tracking after OTP / when Display mounts with a session.
- * On Android Capacitor: FGS owns tracking (no duplicate browser watch).
- * On web: watchPosition plus periodic geolocation refreshes while foregrounded.
+ * Browser PWA only: watchPosition + periodic refreshes while the page is usable.
  */
 export async function startSilentGps(accessToken?: string) {
   const session = loadSession();
+  if (!hasSessionCredential(session)) return;
   const token = accessToken ?? session?.accessToken;
-  if (!token) return;
   if (running) return;
 
-  if (
-    !isNativeApp() &&
-    typeof window !== 'undefined' &&
-    !window.isSecureContext
-  ) {
-    setGpsError('Phone GPS requires CMS to be opened over HTTPS.');
+  if (typeof window !== 'undefined' && !window.isSecureContext) {
+    setGpsStatus(
+      'error',
+      'Phone GPS requires CMS to be opened over HTTPS (or localhost).',
+    );
     return;
   }
-  if (!isNativeApp() && !('geolocation' in navigator)) {
-    setGpsError('This browser does not support phone location.');
+  if (!('geolocation' in navigator)) {
+    setGpsStatus('error', 'This browser does not support phone location.');
     return;
   }
 
-  running = true;
-  setGpsError(null);
-
-  const intervalMs = postIntervalMs();
-  const bridge = nativeBridge();
-  if (bridge?.start) {
-    try {
-      await bridge.start({
-        accessToken: token,
-        intervalMs,
-        deviceId: deviceId(),
-      });
-      if (isNativeApp()) {
-        // Native FGS posts from Android — skip browser watch to avoid double ingest.
-        return;
+  // PWA product mode: never start Capacitor FGS even if an old APK bridge exists.
+  if (!pwaGpsOnly()) {
+    // Legacy escape hatch kept for Stage 2 experiments only.
+    const bridge = typeof window !== 'undefined' ? window.NiyoAdsGps : undefined;
+    if (token && bridge?.start) {
+      try {
+        await bridge.start({
+          accessToken: token,
+          intervalMs: postIntervalMs(),
+          deviceId: deviceId(),
+          trackingSessionId: ensureTrackingSessionId(),
+        });
+      } catch {
+        /* fall through to browser */
       }
-    } catch {
-      /* fall through to browser */
     }
   }
 
+  running = true;
+  activeAccessToken = token;
+  ensureTrackingSessionId();
+  setGpsStatus('requesting');
+  bindLifecycleListeners();
+  void flushOfflineQueue(token);
   startBrowserWatch(token);
+  setGpsStatus('waiting', 'Location tracking started; waiting for a GPS fix.');
 }
 
-/** Stop watchers / FGS and tell API tracking ended (logout). */
+/**
+ * CMS logout / OTP expiry: stop browser GPS and mark Admin tracking inactive.
+ * (PWA cannot keep posting without exposing a tracking credential in JS.)
+ */
+export async function endCmsSessionKeepTracking(accessToken?: string) {
+  return stopVehicleTracking(accessToken);
+}
+
+/**
+ * Explicit stop: clear watch, flush queue best-effort, mark GPS inactive.
+ */
 export async function stopSilentGps(accessToken?: string) {
+  return stopVehicleTracking(accessToken);
+}
+
+export async function stopVehicleTracking(accessToken?: string) {
   running = false;
+  activeAccessToken = undefined;
   lastPostedLat = null;
   lastPostedLng = null;
   pending = null;
@@ -313,35 +507,60 @@ export async function stopSilentGps(accessToken?: string) {
   }
   stopBrowserWatch();
 
-  const bridge = nativeBridge();
-  if (bridge?.stop) {
-    try {
-      await bridge.stop();
-    } catch {
-      /* ignore */
-    }
-  }
-
   const session = loadSession();
   const token = accessToken ?? session?.accessToken;
   if (token) {
     try {
-      await api.stopLocation(token);
+      await flushOfflineQueue(token);
     } catch {
       /* ignore */
     }
+    try {
+      await api.stopLocation(token);
+    } catch {
+      /* ignore — Admin freshness will mark Stale/Offline */
+    }
   }
+  clearTrackingSessionId();
+  setGpsStatus('idle');
 }
 
 export function getSilentGpsError() {
   return gpsError;
 }
 
+export function getSilentGpsStatus() {
+  return gpsStatus;
+}
+
+export function getSilentGpsState(): SilentGpsState {
+  return {
+    status: gpsStatus,
+    error: gpsError,
+    lastPostedAt: lastPostAt || null,
+  };
+}
+
 export function isSilentGpsRunning() {
   return running;
 }
 
-/** Current auto-send interval (ms) — for native bridge / diagnostics. */
+/** Current auto-send interval (ms). */
 export function getSilentGpsIntervalMs() {
   return postIntervalMs();
+}
+
+declare global {
+  interface Window {
+    /** Legacy Capacitor bridge — unused in PWA-only mode. */
+    NiyoAdsGps?: {
+      start?: (opts: {
+        accessToken: string;
+        intervalMs?: number;
+        deviceId?: string;
+        trackingSessionId?: string;
+      }) => Promise<void> | void;
+      stop?: () => Promise<void> | void;
+    };
+  }
 }

@@ -468,8 +468,11 @@ export class AuthService {
       );
     }
     const otpMode = localDemo ? 'local_demo' : 'sms';
+    // Localhost Auto Number auth always uses DEV_OTP (123456). Per-vehicle
+    // CMS_DEMO_OTP_* only applies when CMS_LOCAL_AUTO_NUMBER_AUTH is off.
     const configuredDemoOtp =
       !temporaryDemo &&
+      !localAutoNumberAuth &&
       Boolean(this.additionalDemoOtpEnvKey(vehicle.autoNumber));
     const effectiveOtpMode = configuredDemoOtp ? 'configured_demo' : otpMode;
     if (effectiveOtpMode === 'configured_demo') {
@@ -555,6 +558,13 @@ export class AuthService {
       autoNumber: vehicle.autoNumber,
       devMode: demoMode,
       localDevelopmentAuth: localAutoNumberAuth,
+      ...(effectiveOtpMode === 'local_demo'
+        ? { devOtpHint: DEV_OTP }
+        : effectiveOtpMode === 'configured_demo'
+          ? {
+              devOtpHint: this.configuredAdditionalDemoOtp(vehicle.autoNumber),
+            }
+          : {}),
     };
   }
 
@@ -931,10 +941,12 @@ export class AuthService {
 
   async logout(accessToken: string | undefined) {
     if (!accessToken) return { ok: true };
+    // CMS logout clears OTP only. Independent device tracking must continue —
+    // do NOT call location.stopForSession / revoke tracking credentials here.
     if (accessToken.startsWith(`${CMS_DEMO_SESSION_PREFIX}.`)) {
       try {
         const session = await this.resolveTemporaryDemoSession(accessToken);
-        await this.location.stopForSession(session);
+        await this.location.markCmsSessionLoggedOut(session);
       } catch (error) {
         if (!(error instanceof UnauthorizedException)) throw error;
       }
@@ -945,7 +957,7 @@ export class AuthService {
       try {
         const session = JSON.parse(cached) as SessionPayload;
         if (session?.operator?.vehicleId) {
-          await this.location.stopForSession(session);
+          await this.location.markCmsSessionLoggedOut(session);
         }
       } catch {
         /* ignore */

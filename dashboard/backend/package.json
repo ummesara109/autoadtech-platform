@@ -5,7 +5,9 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "dev": "node --watch server.js"
+    "dev": "node --watch server.js",
+    "test:campaign-verification": "node --test utils/campaign-verification.test.js",
+    "test:playback-materialize": "node --test utils/playback-materialize.test.js"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.57.0",

@@ -5,22 +5,122 @@ const { availability, todayIST, isDate, isTime } = require('../utils/availabilit
 const { FORMATS } = require('./uploads');
 const { estimate, daysBetween } = require('../utils/estimate');
 const { rate } = require('../utils/stats');
+const { campaignVerificationError } = require('../utils/campaign-verification');
 
 const router = express.Router();
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 
-function approvalSteps(c) {
+function approvalSteps(c, delivery = null) {
   const rejected = c.status === 'Rejected';
-  const approved = !['Pending Approval', 'Rejected'].includes(c.status);
-  const running = ['Active', 'Paused', 'Completed'].includes(c.status);
+  const failed = c.status === 'Failed';
+  const approved = !['Pending Approval', 'Rejected', 'Draft'].includes(c.status);
+  const running = ['Active', 'Paused'].includes(c.status);
+  const scheduled = ['Scheduled', 'Approved'].includes(c.status);
+  const allocating =
+    scheduled &&
+    delivery &&
+    (delivery.pendingAssignments > 0 || delivery.selectedVehicles === 0);
 
   return [
     { key: 'submitted', label: 'Submitted', state: 'done', date: c.submittedAt },
-    { key: 'review', label: 'Admin review', state: c.status === 'Pending Approval' ? 'current' : 'done' },
-    { key: 'decision', label: rejected ? 'Rejected' : 'Approved', state: rejected ? 'rejected' : approved ? 'done' : 'todo', date: c.decidedAt },
-    { key: 'live', label: 'Live', state: rejected ? 'todo' : c.status === 'Completed' ? 'done' : running ? 'current' : 'todo' },
+    {
+      key: 'review',
+      label: 'Admin review',
+      state: c.status === 'Pending Approval' ? 'current' : 'done'
+    },
+    {
+      key: 'decision',
+      label: rejected ? 'Rejected' : failed ? 'Failed' : 'Approved',
+      state: rejected || failed ? 'rejected' : approved ? 'done' : 'todo',
+      date: c.decidedAt
+    },
+    {
+      key: 'allocation',
+      label: allocating ? 'Allocating devices' : 'Devices allocated',
+      state: rejected || failed
+        ? 'todo'
+        : allocating
+          ? 'current'
+          : delivery && delivery.assignedDevices > 0
+            ? 'done'
+            : approved
+              ? 'current'
+              : 'todo'
+    },
+    {
+      key: 'live',
+      label: c.status === 'Completed' ? 'Completed' : 'Live',
+      state: rejected || failed
+        ? 'todo'
+        : c.status === 'Completed'
+          ? 'done'
+          : running
+            ? 'current'
+            : 'todo'
+    }
   ];
+}
+
+async function deliveryProgressForOwner(ownerId, campaignIds = []) {
+  if (!campaignIds.length) return new Map();
+
+  const [{ data: assignments, error: aErr }, { data: targets, error: tErr }] =
+    await Promise.all([
+      supabase
+        .from('campaign_device_assignments')
+        .select('campaign_id, status')
+        .in('campaign_id', campaignIds),
+      supabase
+        .from('campaign_target_vehicles')
+        .select('campaign_id')
+        .in('campaign_id', campaignIds)
+        .eq('status', 'reserved')
+    ]);
+
+  if (aErr || tErr) return new Map();
+
+  const map = new Map();
+  for (const id of campaignIds) {
+    map.set(String(id), {
+      selectedVehicles: 0,
+      assignedDevices: 0,
+      pendingAssignments: 0,
+      failedAssignments: 0
+    });
+  }
+
+  for (const row of targets || []) {
+    const key = String(row.campaign_id);
+    const entry = map.get(key) || {
+      selectedVehicles: 0,
+      assignedDevices: 0,
+      pendingAssignments: 0,
+      failedAssignments: 0
+    };
+    entry.selectedVehicles += 1;
+    map.set(key, entry);
+  }
+
+  for (const row of assignments || []) {
+    const key = String(row.campaign_id);
+    const entry = map.get(key) || {
+      selectedVehicles: 0,
+      assignedDevices: 0,
+      pendingAssignments: 0,
+      failedAssignments: 0
+    };
+    if (['queued', 'delivered', 'completed'].includes(row.status)) {
+      entry.assignedDevices += 1;
+    } else if (row.status === 'pending') {
+      entry.pendingAssignments += 1;
+    } else if (row.status === 'failed') {
+      entry.failedAssignments += 1;
+    }
+    map.set(key, entry);
+  }
+
+  return map;
 }
 
 // Convert Supabase database fields to the frontend's camelCase format
@@ -49,7 +149,13 @@ function mapCampaign(c) {
   };
 }
 
-function withDetails(c, allCampaigns = [], invoices = [], locations = []) {
+function withDetails(
+  c,
+  allCampaigns = [],
+  invoices = [],
+  locations = [],
+  deliveryById = new Map()
+) {
   const campaign = c.owner_id !== undefined ? mapCampaign(c) : c;
 
   const loc = locations.find(l => l.id === campaign.location);
@@ -67,6 +173,7 @@ function withDetails(c, allCampaigns = [], invoices = [], locations = []) {
   });
 
   const { daily, ...rest } = campaign;
+  const delivery = deliveryById.get(String(campaign.id)) || null;
 
   return {
     ...rest,
@@ -83,7 +190,8 @@ function withDetails(c, allCampaigns = [], invoices = [], locations = []) {
       status: inv.status,
       amount: Number(inv.amount)
     } : null,
-    approval: approvalSteps(campaign)
+    delivery,
+    approval: approvalSteps(campaign, delivery)
   };
 }
 
@@ -127,8 +235,13 @@ router.get('/', async (req, res) => {
 
     if (locationError) throw locationError;
 
+    const deliveryById = await deliveryProgressForOwner(
+      req.user.id,
+      list.map(c => c.id)
+    );
+
     res.json(list.map(c =>
-      withDetails(c, data, invoices || [], locations || [])
+      withDetails(c, data, invoices || [], locations || [], deliveryById)
     ));
   } catch (error) {
     console.error('Campaign list error:', error.message);
@@ -189,7 +302,17 @@ router.get('/:id', async (req, res) => {
     if (invoiceError) throw invoiceError;
     if (locationError) throw locationError;
 
-    res.json(withDetails(campaign, [campaign], invoices || [], locations || []));
+    const deliveryById = await deliveryProgressForOwner(req.user.id, [campaign.id]);
+
+    res.json(
+      withDetails(
+        campaign,
+        [campaign],
+        invoices || [],
+        locations || [],
+        deliveryById
+      )
+    );
   } catch (error) {
     console.error('Campaign details error:', error.message);
     res.status(500).json({ error: 'Unable to load campaign.' });
@@ -217,6 +340,11 @@ router.post('/', async (req, res) => {
 
     const cleanName = String(name || '').trim();
     const bad = msg => res.status(400).json({ error: msg });
+
+    const verificationError = campaignVerificationError(req.user);
+    if (verificationError) {
+      return res.status(403).json({ error: verificationError });
+    }
 
     if (!cleanName) return bad('Enter a campaign name.');
     if (cleanName.length > 80) return bad('Campaign name must be 80 characters or fewer.');
@@ -336,6 +464,7 @@ router.post('/', async (req, res) => {
         starts: 0,
         completed: 0,
         interrupted: 0,
+        failed: 0,
         runningHours: 0,
         activeDevices: 0
       },

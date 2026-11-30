@@ -1,7 +1,7 @@
 {
   "name": "niyoads-silent-gps",
-  "version": "0.1.0",
-  "description": "Capacitor plugin: Android foreground location service for CMS Display silent GPS",
+  "version": "0.2.0",
+  "description": "Capacitor plugin: independent Kotlin Android foreground GPS (continues after CMS WebView close)",
   "main": "dist/plugin.cjs.js",
   "module": "dist/esm/index.js",
   "types": "dist/esm/index.d.ts",

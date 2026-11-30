@@ -1079,7 +1079,7 @@ describe('AuthService.devAuthEnabled', () => {
 });
 
 describe('AuthService.logout', () => {
-  it('stops the session-bound GPS forwarding before clearing the session', async () => {
+  it('marks CMS session logged out without stopping independent GPS tracking', async () => {
     const callOrder: string[] = [];
     const session: SessionPayload = {
       accessToken: 'access-token',
@@ -1105,10 +1105,10 @@ describe('AuthService.logout', () => {
       }),
     } as unknown as RedisService;
     const location = {
-      stopForSession: jest.fn().mockImplementation(async () => {
-        callOrder.push('stop-gps');
-        return { ok: true };
+      markCmsSessionLoggedOut: jest.fn().mockImplementation(async () => {
+        callOrder.push('session-logout');
       }),
+      stopForSession: jest.fn(),
     } as unknown as LocationService;
     const supabase = { isConfigured: false } as SupabaseService;
     const config = {
@@ -1124,8 +1124,9 @@ describe('AuthService.logout', () => {
 
     await auth.logout(session.accessToken);
 
-    expect(location.stopForSession).toHaveBeenCalledWith(session);
+    expect(location.markCmsSessionLoggedOut).toHaveBeenCalledWith(session);
+    expect(location.stopForSession).not.toHaveBeenCalled();
     expect(redis.del).toHaveBeenCalledWith('cms:session:access-token');
-    expect(callOrder).toEqual(['stop-gps', 'clear-session']);
+    expect(callOrder).toEqual(['session-logout', 'clear-session']);
   });
 });

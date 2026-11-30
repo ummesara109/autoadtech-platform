@@ -1,16 +1,25 @@
 package com.niyoads.autodisplay;
 
+import android.graphics.Color;
 import android.os.Bundle;
 import android.view.View;
 import android.view.WindowManager;
 
+import androidx.core.view.WindowCompat;
+
 import com.getcapacitor.BridgeActivity;
 
 public class MainActivity extends BridgeActivity {
+    private static final int CMS_BG = Color.parseColor("#0B1F17");
+
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        getWindow().setStatusBarColor(CMS_BG);
+        getWindow().setNavigationBarColor(CMS_BG);
+        getWindow().getDecorView().setBackgroundColor(CMS_BG);
+        WindowCompat.setDecorFitsSystemWindows(getWindow(), true);
         applyImmersiveDisplayMode();
     }
 

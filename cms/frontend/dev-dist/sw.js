@@ -78,7 +78,7 @@ define(['./workbox-63ab604a'], (function (workbox) { 'use strict';
    */
   workbox.precacheAndRoute([{
     "url": "/index.html",
-    "revision": "0.q6doeeqr80g"
+    "revision": "0.ctmq1jst8b8"
   }], {});
   workbox.cleanupOutdatedCaches();
   workbox.registerRoute(new workbox.NavigationRoute(workbox.createHandlerBoundToURL("/index.html"), {
@@ -93,10 +93,13 @@ define(['./workbox-63ab604a'], (function (workbox) { 'use strict';
     url
   }) => request.destination === "video" || /\.(mp4|webm|ogg|m4v)(\?|$)/i.test(url.pathname), new workbox.NetworkOnly(), 'GET');
   workbox.registerRoute(({
+    url
+  }) => url.pathname.includes("/campaign-creatives/") || url.pathname.includes("/storage/v1/object/") || /\.(jpe?g|png|gif|webp)(\?|$)/i.test(url.pathname) && url.hostname.includes("supabase"), new workbox.NetworkOnly(), 'GET');
+  workbox.registerRoute(({
     request,
     url
-  }) => (request.destination === "image" || url.pathname.startsWith("/icons/")) && !/\.(mp4|webm|ogg|m4v)(\?|$)/i.test(url.pathname), new workbox.CacheFirst({
-    "cacheName": "cms-ad-media-images-v2",
+  }) => (request.destination === "image" || url.pathname.startsWith("/icons/")) && !url.pathname.includes("/campaign-creatives/") && !url.pathname.includes("/storage/v1/object/") && !/\.(mp4|webm|ogg|m4v)(\?|$)/i.test(url.pathname), new workbox.CacheFirst({
+    "cacheName": "cms-ad-media-images-v3",
     plugins: [new workbox.ExpirationPlugin({
       maxEntries: 48,
       maxAgeSeconds: 604800

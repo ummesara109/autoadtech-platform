@@ -116,9 +116,9 @@ export function OtpPage() {
         <Title
           subtitle={
             active.localDevelopmentAuth
-              ? `Local development authentication is enabled for ${active.autoNumber}. Use OTP 123456.`
+              ? `Local development authentication is enabled for ${active.autoNumber}. Use OTP ${active.devOtpHint || '123456'}.`
               : active.devMode
-                ? `Temporary testing mode is enabled for ${active.autoNumber}. Enter the test OTP provided to you.`
+                ? `Temporary testing mode is enabled for ${active.autoNumber}. Use OTP ${active.devOtpHint || 'the test code provided to you'}.`
                 : `We sent a 6-digit code to ${active.maskedMobile} for ${active.autoNumber}.`
           }
         >

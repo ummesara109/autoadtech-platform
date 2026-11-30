@@ -50,8 +50,16 @@ export default function Verification() {
     data.status === 'under_review' ||
     data.status === 'verified';
 
-  const set = (k) => (e) =>
-    setForm((f) => ({ ...f, [k]: e.target.value }));
+  const set = (k) => (e) => {
+    let value = e.target.value;
+    if (k === 'pan') {
+      value = value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 10);
+    }
+    if (k === 'gstin') {
+      value = value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 15);
+    }
+    setForm((f) => ({ ...f, [k]: value }));
+  };
 
   const pick = async (file) => {
     if (!file) return;
@@ -79,11 +87,23 @@ export default function Verification() {
     setError('');
     setBusy(true);
 
+    const pan = form.pan.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 10);
+    const gstin = form.gstin.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 15);
+    setForm((f) => ({ ...f, pan, gstin }));
+
+    if (!/^[A-Z]{5}\d{4}[A-Z]$/.test(pan)) {
+      setBusy(false);
+      setError('Enter a valid PAN, for example ABCDE1234F.');
+      return;
+    }
+
     try {
       await api('/verification', {
         method: 'PUT',
         body: {
-          ...form,
+          legalName: form.legalName.trim(),
+          pan,
+          gstin,
           documentId: doc?.id,
           documentName: doc?.name
         }

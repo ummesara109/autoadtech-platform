@@ -1,0 +1,20 @@
+{
+  "screenId": "7a1a4bce-7a15-4492-bed0-dfbd15cb4aef",
+  "vehicleId": "107d0e8e-c99c-4efa-b242-ca06517f4143",
+  "ads": [
+    {
+      "title": "Demo Ad 1 Restaurant",
+      "advertiser": "NiyoAds Demo",
+      "durationSec": 30,
+      "mediaUrl": "/test-ad-restaurant.mp4",
+      "externalAdId": "dev-demo-restaurant-20261127a"
+    },
+    {
+      "title": "Demo Ad 2 BBQ Catering",
+      "advertiser": "NiyoAds Demo",
+      "durationSec": 30,
+      "mediaUrl": "/ad2-bbq-catering.mp4",
+      "externalAdId": "dev-demo-bbq-20261127a"
+    }
+  ]
+}

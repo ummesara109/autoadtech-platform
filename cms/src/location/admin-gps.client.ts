@@ -31,10 +31,15 @@ export type AdminGpsPayload = {
   trackingActive?: boolean;
   source?: 'device_gps';
   speedKmh?: number | null;
+  headingDeg?: number | null;
+  trackingSessionId?: string | null;
+  locationSource?: string | null;
   /** Monotonic stream hint for clients (optional). */
   streamSeq?: number;
   /** Real CMS queue PLAYING item (or null when idle). */
   currentAd?: AdminGpsCurrentAd;
+  /** True when GPS arrived via OTP CMS session (not tracking-only token). */
+  cmsSessionActive?: boolean;
 };
 
 /**
@@ -226,6 +231,40 @@ export class AdminGpsClient implements OnModuleDestroy {
     } catch (err) {
       this.logger.warn(
         `Admin GPS stop skipped: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  /** CMS OTP logout — clear Now playing / session flag; keep GPS tracking active. */
+  async forwardSessionLogout(payload: {
+    autoNumber: string;
+    cmsVehicleId?: string;
+    cmsScreenId?: string;
+    vehicleId?: string;
+    screenId?: string;
+  }): Promise<void> {
+    if (!this.isConfigured) return;
+    const url = `${this.baseUrl()}/api/cms/gps/session-logout`;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: this.requestHeaders(),
+        body: JSON.stringify({
+          ...payload,
+          cmsSessionActive: false,
+          currentAd: null,
+        }),
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        this.logger.warn(
+          `Admin session-logout failed: HTTP ${res.status}; ${this.responseFailure(res.status, text)}`,
+        );
+      }
+    } catch (err) {
+      this.logger.warn(
+        `Admin session-logout skipped: ${err instanceof Error ? err.message : String(err)}`,
       );
     }
   }

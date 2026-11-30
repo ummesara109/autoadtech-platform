@@ -113,14 +113,23 @@ router.put('/verification', async (req, res) => {
     }
 
     const legalName = String(req.body?.legalName || '').trim();
-    const pan = String(req.body?.pan || '').trim().toUpperCase();
-    const gstin = String(req.body?.gstin || '').trim().toUpperCase();
+    // Strip spaces/punctuation so pasted or CSS-only uppercase values still validate.
+    const pan = String(req.body?.pan || '')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase();
+    const gstin = String(req.body?.gstin || '')
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase();
     const documentId = String(req.body?.documentId || '');
 
     const bad = (msg) => res.status(400).json({ error: msg });
 
     if (!legalName) {
       return bad('Enter the registered business name.');
+    }
+
+    if (!pan) {
+      return bad('Enter your PAN, for example ABCDE1234F.');
     }
 
     if (!PAN.test(pan)) {
